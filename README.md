@@ -114,8 +114,10 @@ default). A `send_email` tool exists but is **not registered** unless you arm it
 
 ## Security model (the short version)
 
-- **Official libraries only.** Anthropic's `mcp` SDK, Google's API and auth clients,
-  `cryptography`, and `keyring`. No community MCP code to vet or be poisoned through.
+- **Official libraries as direct dependencies.** The direct dependencies are Anthropic's
+  `mcp` SDK, Google's API and auth clients, `cryptography`, and `keyring`, so there is no
+  community MCP code to vet or be poisoned through. They pull in about 50 other packages,
+  and `requirements.lock` pins every one of them with hashes.
 - **Per-account encrypted tokens.** Fernet (authenticated encryption), with the key in the
   macOS Keychain and an atomic `0600` key-file fallback. Decryption tries every reachable
   key, so a locked-Keychain session can't strand your tokens.
@@ -135,7 +137,8 @@ default). A `send_email` tool exists but is **not registered** unless you arm it
   `~/.gmail-mcp-private/audit.log` (`0600`, rotating). Never content, queries, subjects or
   recipients. If an audit write fails, the result says so.
 - **Local only.** stdio transport; the server never opens a network port.
-- **Pinned supply chain.** `requirements.lock` is hash-pinned (`pip --require-hashes`).
+- **Pinned supply chain.** `requirements.lock` is hash-pinned (`pip --require-hashes`), and
+  `tools/check_lock.py` checks it (see "Release checks").
 
 Full guarantees, enforcement layers and residual risks: [SECURITY.md](SECURITY.md).
 
@@ -308,6 +311,18 @@ runtime folder under `.test-tmp/` (gitignored) with a Keychain tripwire, so it n
 touches your real folder, tokens or Keychain. Run it with Python 3.14.6, the version the
 export view is fingerprinted against.
 
+### Release checks (maintainers)
+
+Before a release, on the release commit:
+
+1. the offline suite, above;
+2. `.venv/bin/python tools/check_lock.py --online`: the offline lock checks (every entry
+   pinned and hashed, the certifi floor, the trust bundle, the installed versions, and
+   marker coverage for CPython 3.12, 3.13 and 3.14), two `pip-audit` runs (the PyPI and
+   the OSV vulnerability services, with one reviewed ignore table), and a wheels-only dry
+   run of the lock for CPython 3.12, 3.13 and 3.14 on Apple silicon and Intel Macs;
+3. the renderer release gates (`tools/render_gates.py`, below), every gate passing.
+
 ## Known limits
 
 - **A long export or label operation blocks that session's server.** That can be up to a
@@ -361,6 +376,7 @@ and the two never conflict. Re-run the PDF gates and measurements on each machin
 | `renderer.py`, `procinfo.py` | Chrome over a pipe, with the supervisor; process inspection |
 | `journal.py`, `labels.py`, `locks.py` | The label recovery journal, label administration, host-wide locks |
 | `tools/render_gates.py`, `tools/pdf_readiness.py` | The renderer release gates; the readiness report |
+| `tools/check_lock.py` | The lock checks: pins, hashes, certifi, marker coverage, and the release audits and dry runs |
 | `tests/` | The offline suite |
 | `setup.sh`, `CLAUDE.md` | One-command install; the brief that lets Claude Code run your setup |
 

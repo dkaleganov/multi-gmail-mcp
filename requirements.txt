@@ -1,8 +1,9 @@
-# multi-gmail-mcp dependencies.
-# Only official Anthropic + Google libraries, plus standard crypto/keyring.
-# These ">=" floors are for the draft; at install we pin an exact, verified set:
-#   pip install -r requirements.txt && pip freeze > requirements.lock
-# and thereafter install from requirements.lock so nothing updates underneath us.
+# multi-gmail-mcp direct dependencies: official Anthropic + Google libraries, plus standard
+# crypto/keyring. These ">=" floors are the input to the lock, not an install list.
+# requirements.lock is generated from this file on Python 3.14 with
+#   pip-compile --generate-hashes --output-file=requirements.lock requirements.txt
+# and pins every package these pull in, with hashes. Install from requirements.lock with
+# pip --require-hashes; tools/check_lock.py checks it.
 
 mcp>=1.10.0,<2                  # official Anthropic MCP SDK (FastMCP; tool titles need 1.10, v2 removed FastMCP)
 google-api-python-client>=2.100.0   # official Google API client (Gmail)
