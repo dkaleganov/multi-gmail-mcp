@@ -14,7 +14,7 @@ Security properties:
 - Interactive authorization happens ONLY in authenticate.py. The MCP server only ever
   reads/refreshes existing tokens; it can never start a sign-in.
 
-Requires Python 3.10+.
+Requires CPython 3.12 to 3.14.
 """
 from __future__ import annotations
 

@@ -3,7 +3,8 @@
 # requirements.lock is generated from this file on Python 3.14 with
 #   pip-compile --generate-hashes --output-file=requirements.lock requirements.txt
 # and pins every package these pull in, with hashes. Install from requirements.lock with
-# pip --require-hashes; tools/check_lock.py checks it.
+# pip --require-hashes; setup.sh installs only from it (tools/install_locked.py), and
+# tools/check_lock.py checks it.
 
 mcp>=1.10.0,<2                  # official Anthropic MCP SDK (FastMCP; tool titles need 1.10, v2 removed FastMCP)
 google-api-python-client>=2.100.0   # official Google API client (Gmail)

@@ -2,6 +2,10 @@ __pycache__/
 *.pyc
 .venv/
 venv/
+# setup's transaction names (tools/install_locked.py): a directory or a file, so no trailing slash
+.venv.lock
+.venv.rollback
+.venv.discard
 
 # Secrets / per-user config / tokens — never commit.
 # (These normally live in ~/.gmail-mcp-private, outside this tree, but guard anyway.)

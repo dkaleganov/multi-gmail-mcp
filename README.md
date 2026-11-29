@@ -138,7 +138,9 @@ default). A `send_email` tool exists but is **not registered** unless you arm it
   recipients. If an audit write fails, the result says so.
 - **Local only.** stdio transport; the server never opens a network port.
 - **Pinned supply chain.** `requirements.lock` is hash-pinned (`pip --require-hashes`), and
-  `tools/check_lock.py` checks it (see "Release checks").
+  `tools/check_lock.py` checks it (see "Release checks"). `setup.sh` installs project
+  dependencies only from the lock, wheels only, into a new venv; there is no unpinned
+  fallback, and a failed install puts the previous environment back.
 
 Full guarantees, enforcement layers and residual risks: [SECURITY.md](SECURITY.md).
 
@@ -148,8 +150,8 @@ Full guarantees, enforcement layers and residual risks: [SECURITY.md](SECURITY.m
   Service backend or the key-file fallback, but that is untested. Exports need macOS,
   because every exported file must carry the macOS quarantine attribute. FileVault is
   strongly recommended.
-- **Python 3.10 or newer** for the server. **Python 3.14.6** for the export view, which is
-  the sanitized `.html`, the PDF, and inline-image detection:
+- **CPython 3.12, 3.13 or 3.14** for the server. **Python 3.14.6** for the export view, which
+  is the sanitized `.html`, the PDF, and inline-image detection:
   - The view relies on eleven CPython 3.14.6 internals, which are fingerprinted.
   - On any other version they report `stdlib-changed`: `html` and `pdf` exports are
     unavailable, and inline images are saved as ordinary attachments. Reading, search,
@@ -215,8 +217,15 @@ JSON is a file you download yourself.
    ./setup.sh
    ```
    It does the rest, in order:
-   - picks Python (3.14 if present) and builds a venv;
-   - installs the hash-pinned dependencies;
+   - picks Python (CPython 3.12 to 3.14, preferring 3.14) and builds a new venv at `.venv`;
+   - installs the project dependencies pinned in `requirements.lock`, hash-checked and
+     wheels only (`--require-hashes --only-binary=:all:`). If that fails, it stops with pip's
+     error and puts the previous state back: the previous `.venv`, or none on a fresh
+     install. After a crash of the setup process, the next run restores that state first.
+     After a machine power loss during setup, run it again; only a successful run counts.
+     If it prints that it is waiting for a stopped step to exit, leave it running: it has
+     neither committed nor rolled back and still holds its lock. `./setup.sh --deps-only`
+     stops after this step, without the sign-ins below;
    - creates any missing export folder;
    - opens a browser sign-in for each configured account. Pick the matching inbox. On the
      "Google hasn't verified this app" screen (it's *your* app), click **Advanced →
@@ -224,6 +233,26 @@ JSON is a file you download yourself.
    - registers the server with Claude Code as `multi-gmail-mcp`;
    - verifies the setup and shows the PDF readiness state.
 5. **Test:** in a new Claude session, ask for `list_accounts`.
+
+## Updating
+
+1. Close every Claude session that uses this server before you update, if you can. If the
+   current session runs the update for you, it makes no Gmail tool call from step 2 on.
+2. `git pull`.
+3. `./setup.sh --deps-only`. It needs CPython 3.12, 3.13 or 3.14, and the export views need
+   3.14.6. If it stops, the previous environment is back and the update is incomplete.
+4. Close the session that ran steps 2 and 3 right away, then start a new Claude session. A
+   running server keeps the code it loaded before the update and can load updated files on
+   first use, so only a new session counts as updated.
+5. If you use PDF, re-run the render gates ("Enabling PDF", step 1). PDF stays off until
+   they pass.
+6. If you changed an account's scope, re-run `authenticate.py <alias>`. Editing
+   `accounts.json` doesn't revoke the grant Google issued earlier; to revoke it, remove the
+   app's access in your Google Account, then sign in again.
+
+A server started after `git pull` without step 3 checks its own install first: when its
+Python or its installed packages differ from `requirements.lock`, it prints one
+`Install check:` line to stderr, and `list_accounts` shows the same line.
 
 ### Google Workspace accounts
 
@@ -379,6 +408,7 @@ and the two never conflict. Re-run the PDF gates and measurements on each machin
 | `tools/check_lock.py` | The lock checks: pins, hashes, certifi, marker coverage, and the release audits and dry runs |
 | `tests/` | The offline suite |
 | `setup.sh`, `CLAUDE.md` | One-command install; the brief that lets Claude Code run your setup |
+| `tools/install_locked.py`, `installcheck.py` | The locked venv transaction behind setup's dependency step; the install check the server runs first |
 
 ## License and author
 

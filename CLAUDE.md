@@ -24,10 +24,11 @@ each browser sign-in. Everything below is your playbook.
 
 ## Setup playbook
 
-1. **Python.** Prefer Python 3.14.6 (for example Homebrew's `python@3.14`): the export
-   view (`.html`, PDF, inline images) is fingerprinted against it. Any Python 3.10+ runs
-   the server; on other versions the view reports `stdlib-changed` and everything else
-   works. Check with `python3.14 --version` or `python3 --version`.
+1. **Python.** CPython 3.12, 3.13 or 3.14 runs the server. Prefer Python 3.14.6 (for
+   example Homebrew's `python@3.14`): the export view (`.html`, PDF, inline images) is
+   fingerprinted against it; on other versions the view reports `stdlib-changed` and
+   everything else works. Check with `python3.14 --version` or `python3 --version`. If only
+   Python 3.10, 3.11 or 3.15 is available, stop and ask the user to install Python 3.14.
 
 2. **Accounts config.** If `~/.gmail-mcp-private/accounts.json` is missing or still has
    the placeholder addresses (`you@example.com`, `you@example.org`), ask the user which
@@ -54,11 +55,12 @@ each browser sign-in. Everything below is your playbook.
      `mkdir -p ~/.gmail-mcp-private && chmod 700 ~/.gmail-mcp-private && mv ~/Downloads/client_secret_*.json ~/.gmail-mcp-private/oauth_client.json && chmod 600 ~/.gmail-mcp-private/oauth_client.json`,
      and delete any stray copies left in Downloads after confirming with the user.
 
-4. **Install.** Run `./setup.sh` from the repo root, or do its steps yourself:
-   - a venv at `.venv` built with the chosen Python;
-   - `pip install --require-hashes -r requirements.lock`. Fall back to
-     `pip install -r requirements.txt` only if the lock doesn't match the platform, and
-     tell the user.
+4. **Install.** Run `./setup.sh` from the repo root (or `./setup.sh --deps-only` to rebuild
+   only the venv). It installs the project distributions pinned in `requirements.lock`, with
+   `--require-hashes --only-binary=:all:`, into a new `.venv`, and restores the previous
+   state if that fails. If it fails, stop and show the user pip's error. Never install from
+   `requirements.txt` or without `--require-hashes`, never edit the lock or its hashes to
+   make an install pass, and never create, clear or delete `.venv` by hand.
 
 5. **Export folders.** Every root in `export_roots` must already exist, be owned by the
    user, and not be group- or world-writable: `mkdir -m 700 <root>`. The server never
@@ -101,6 +103,18 @@ each browser sign-in. Everything below is your playbook.
    Remind them that every Chrome update switches PDF off (`gates-not-passed`) until the
    gates are re-run.
 
+## Updating
+
+When the user asks you to update this server:
+
+1. From `git pull` on, make no Gmail tool call in this session: the running server keeps
+   the code it loaded before the update and can load updated files on first use.
+2. Run `git pull`, then `./setup.sh --deps-only`.
+3. When setup ends, tell the user to close this session now and start a new one, and give
+   them the first step for the new session: ask for `list_accounts`.
+
+If setup stops at the dependency step, see Troubleshooting; don't work around it.
+
 ## Tests
 
 `.venv/bin/python -m unittest discover -s tests -t .` from the repo root runs the offline
@@ -122,5 +136,14 @@ suite. It uses a fake Gmail and a fake Chrome and a throwaway runtime folder und
 - **`stdlib-changed`.** The server's Python is not 3.14.6. Point the venv at a 3.14.6
   interpreter, or accept that `.html` and PDF exports are unavailable.
 - **`gates-not-passed` after it used to work.** Chrome updated; re-run step 9.1.
+- **Setup stops at the dependency step.** Show the user pip's error, check the network and
+  the Python version (CPython 3.12 to 3.14), and tell them the previous state was restored
+  and the update is incomplete. Don't work around it: no install from `requirements.txt`, no
+  edits to the lock, no changes to `.venv` by hand.
+- **Setup says it is waiting for a stopped step to exit.** Leave it running. It has neither
+  committed nor rolled back, still holds its lock, and continues by itself once the step
+  exits. A second setup is refused meanwhile.
+- **`Install check:` line.** The server's Python or its installed packages differ from
+  `requirements.lock`. Run `./setup.sh --deps-only`, then have the user start a new session.
 - **Kill switch.** `claude mcp remove multi-gmail-mcp`; revoke at
   myaccount.google.com/permissions; delete `~/.gmail-mcp-private/` to remove everything.

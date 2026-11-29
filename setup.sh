@@ -1,22 +1,45 @@
 #!/usr/bin/env bash
 # One-command setup for multi-gmail-mcp. Run from inside this folder:  ./setup.sh
-# Builds the venv from the hash-pinned lock, checks your config and OAuth client, creates
-# your export folders, runs one browser sign-in per account, registers the server with
-# Claude Code, and verifies. Safe to re-run.
+# Builds a new .venv from the hash-pinned lock (tools/install_locked.py: wheels only, and the
+# previous state comes back if that fails), checks your config and OAuth client, creates your
+# export folders, runs one browser sign-in per account, registers the server with Claude Code,
+# and verifies. Safe to re-run.
+#   ./setup.sh --deps-only   rebuilds .venv from requirements.lock and stops (no sign-ins)
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 CFG_DIR="$HOME/.gmail-mcp-private"
 CFG="${GMAIL_MCP_CONFIG:-$CFG_DIR/accounts.json}"
 
-echo "==> 1/7  Python (3.10+; 3.14.6 for the export view)"
-PY="$(command -v python3.14 || true)"
-[ -n "$PY" ] || [ ! -x /opt/homebrew/opt/python@3.14/bin/python3.14 ] || PY=/opt/homebrew/opt/python@3.14/bin/python3.14
-[ -n "$PY" ] || PY="$(command -v python3 || true)"
-[ -n "$PY" ] || { echo "ERROR: python3 not found. Install Python 3.14 (or at least 3.10) first."; exit 1; }
+DEPS_ONLY=0
+if [ "$#" -gt 1 ]; then
+  echo "usage: ./setup.sh [--deps-only]"; exit 2
+elif [ "$#" -eq 1 ]; then
+  if [ "$1" = "--deps-only" ]; then DEPS_ONLY=1; else echo "usage: ./setup.sh [--deps-only]"; exit 2; fi
+fi
+
+echo "==> 1/7  Python (CPython 3.12 to 3.14; 3.14.6 for the export view)"
+PY=""
+FOUND=""
+for cand in python3.14 /opt/homebrew/opt/python@3.14/bin/python3.14 /usr/local/opt/python@3.14/bin/python3.14 \
+            python3.13 python3.12 python3; do
+  case "$cand" in
+    /*) [ -x "$cand" ] || continue; c="$cand" ;;
+    *) c="$(command -v "$cand" || true)"; [ -n "$c" ] || continue ;;
+  esac
+  v="$("$c" -c 'import sys; print("%d.%d" % sys.version_info[:2])' || true)"
+  [ -n "$v" ] || continue
+  case " $FOUND " in *" $v "*) ;; *) FOUND="${FOUND:+$FOUND, }$v" ;; esac
+  case "$v" in
+    3.12|3.13|3.14) PY="$c"; break ;;
+  esac
+done
+if [ -z "$PY" ]; then
+  echo "Python 3.12, 3.13 or 3.14 is required (found ${FOUND:-none}). Install Python 3.14, for example Homebrew's python@3.14, and re-run ./setup.sh."
+  exit 1
+fi
 "$PY" - <<'P'
 import sys
 v = sys.version.split()[0]
-assert sys.version_info >= (3, 10), f"Need Python 3.10+, have {v}"
 print("   ok:", v, sys.executable)
 if v != "3.14.6":
     print("   NOTE: the export view (.html, PDF, inline images) is fingerprinted against CPython 3.14.6;")
@@ -24,13 +47,10 @@ if v != "3.14.6":
     print("         and .eml are unaffected.")
 P
 
-echo "==> 2/7  virtualenv + dependencies (hash-pinned)"
-"$PY" -m venv "$HERE/.venv"
-if "$HERE/.venv/bin/pip" -q install --require-hashes -r "$HERE/requirements.lock" 2>/dev/null; then
-  echo "   installed from the hash-pinned lock"
-else
-  echo "   WARNING: the lock didn't match this platform — installing UNPINNED from requirements.txt"
-  "$HERE/.venv/bin/pip" -q install -r "$HERE/requirements.txt"
+echo "==> 2/7  virtualenv + dependencies (hash-pinned, wheels only)"
+"$PY" -I "$HERE/tools/install_locked.py" --venv "$HERE/.venv" --lock "$HERE/requirements.lock"
+if [ "$DEPS_ONLY" = 1 ]; then
+  exit 0
 fi
 
 echo "==> 3/7  config ($CFG)"
@@ -104,5 +124,5 @@ echo "   PDF readiness (PDF stays off until you enable it; see README):"
 "$HERE/.venv/bin/python" "$HERE/tools/pdf_readiness.py" || true
 
 echo
-echo "Done. Open a NEW Claude session and try:  list_accounts"
+echo "Done. Close any Claude session that was using this server, then open a new session and try: list_accounts"
 echo "Kill switch: claude mcp remove multi-gmail-mcp   (or delete ~/.gmail-mcp-private)"

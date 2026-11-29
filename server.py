@@ -24,7 +24,9 @@ Guarantees you can verify here:
   settings are configured.
 
 Config: $GMAIL_MCP_CONFIG or <runtime root>/accounts.json, where the runtime root is
-~/.gmail-mcp-private unless $GMAIL_MCP_RUNTIME_DIR is set (tests).   (requires Python 3.10+)
+~/.gmail-mcp-private unless $GMAIL_MCP_RUNTIME_DIR is set (tests).
+Requires CPython 3.12 to 3.14 (3.14.6 for the export views); installcheck runs first and reports
+an interpreter or installed packages that differ from requirements.lock (D9).
 """
 from __future__ import annotations
 
@@ -32,6 +34,10 @@ import collections
 import json
 import os
 import sys
+
+import installcheck  # first project import, before any third-party import (D9)
+
+INSTALL_NOTICE = installcheck.startup_notice()  # fixed text and counts only; printed once to stderr
 
 from googleapiclient.errors import HttpError
 from mcp.server.fastmcp import FastMCP
@@ -217,13 +223,14 @@ def _run(event: str, account: str, fn) -> str:
 def list_accounts() -> str:
     """List the configured Gmail accounts and each one's authorization status (read-only —
     does not refresh tokens)."""
+    notice = (INSTALL_NOTICE + "\n") if INSTALL_NOTICE else ""
     if not CONFIG.get("accounts"):
-        return "No accounts configured."
+        return notice + "No accounts configured."
     lines = []
     for a in CONFIG["accounts"]:
         scopes = auth.SCOPES.get(a.get("scope", "modify"), auth.SCOPES["modify"])
         lines.append(f"- {a['alias']} <{a['email']}> scope={a.get('scope', 'modify')} — {auth.account_status(a['alias'], scopes)}")
-    out = "Configured accounts:\n" + "\n".join(lines)
+    out = notice + "Configured accounts:\n" + "\n".join(lines)
     return out if _audit("list_accounts", None) else out + "\n" + AUDIT_DEGRADED
 
 
