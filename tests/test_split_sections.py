@@ -199,7 +199,7 @@ class SplitBodyTools(unittest.TestCase):
     def test_second_section_reference_makes_the_image_inline(self):
         for make in (split_related_inside, split_related_outside):
             mid = self.f.add_message(make())
-            lst = re.findall(r"^\[(\d+)\] (.+)$", fenced_part(self.s.read_email("alpha", mid)), re.M)
+            lst = re.findall(r"^(?:> )?\[(\d+)\] (.+)$", fenced_part(self.s.read_email("alpha", mid)), re.M)
             self.assertEqual([i for i, _ in lst], ["1", "2"], make.__name__)
             self.assertTrue(lst[0][1].startswith("Invoice.pdf (application/pdf, ") and lst[0][1].endswith(", attachment)"), lst)
             self.assertTrue(lst[1][1].startswith("signature.png (image/png, ") and lst[1][1].endswith(", inline)"), lst)

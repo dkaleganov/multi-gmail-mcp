@@ -61,7 +61,7 @@ class EndToEnd(unittest.TestCase):
     def test_defaults_save_every_listed_part_that_is_not_inline(self):
         for name, (make, want) in C.CASES.items():
             mid = self.f.add_message(make())
-            listed = re.findall(r"^\[(\d+)\] (.+)$", fenced_part(self.s.read_email("alpha", mid)), re.M)
+            listed = re.findall(r"^(?:> )?\[(\d+)\] (.+)$", fenced_part(self.s.read_email("alpha", mid)), re.M)
             self.assertEqual([i for i, _ in listed], [str(i) for i in range(1, len(want) + 1)], name)
             out = self.s.save_attachments("alpha", mid)
             body = fenced_part(out)

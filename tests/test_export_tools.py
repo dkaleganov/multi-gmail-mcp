@@ -34,7 +34,8 @@ class ExportToolTests(unittest.TestCase):
             (b"blob", "application", "octet-stream", None, "attachment")]))
         out = self.s.read_email("alpha", mid)
         body = fenced_part(out)
-        self.assertIn("Attachments:\n[1] invoice.pdf (application/pdf, ", body)
+        # the listing sits inside the fence, whose lines starting with "[" are quoted with "> " (GML-05)
+        self.assertRegex(body, r"Attachments:\n(?:> )?\[1\] invoice\.pdf \(application/pdf, ")
         self.assertRegex(body, r"\[2\] part-[0-9.]+\.bin \[generated name\] \(application/octet-stream")
         self.assertIn("See attached.", body)   # existing read output does not regress
 

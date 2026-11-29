@@ -64,7 +64,7 @@ class D16Tests(unittest.TestCase):
         support.assert_isolated(self)
 
     def listing(self, mid):
-        return re.findall(r"^\[(\d+)\] (.+)$", fenced_part(self.s.read_email("alpha", mid)), re.M)
+        return re.findall(r"^(?:> )?\[(\d+)\] (.+)$", fenced_part(self.s.read_email("alpha", mid)), re.M)
 
     def test_apple_mail_inline_pdf_is_saved_by_default_next_to_an_inline_image(self):
         mid = self.f.add_message(apple_mail_related())
@@ -87,7 +87,7 @@ class D16Tests(unittest.TestCase):
             mid = self.f.add_message(raw)
             lst = self.listing(mid)
             out = fenced_part(self.s.save_attachments("alpha", mid, include_inline=True))
-            saved = re.findall(r"^\[(\d+)\] state=saved\n    original name: (\S+)", out, re.M)
+            saved = re.findall(r"^(?:> )?\[(\d+)\] state=saved\n    original name: (\S+)", out, re.M)
             self.assertEqual([(i, n.split(" ")[0]) for i, n in lst], saved)
 
     def test_unreferenced_image_and_mixed_shape_are_attachments(self):
