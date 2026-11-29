@@ -10,6 +10,8 @@ import html
 import re
 from email.mime.text import MIMEText
 
+import output
+
 from googleapiclient.discovery import build
 from google.oauth2.credentials import Credentials
 
@@ -35,14 +37,67 @@ def _b64d(data: str) -> bytes:
     return base64.urlsafe_b64decode(data + "=" * (-len(data) % 4))
 
 
+_HEADER_CONTROLS = re.compile("[\x00-\x08\x0a-\x1f\x7f-\x9f\u2028\u2029]")
+
+
 def _no_crlf(value: str | None, field: str) -> str | None:
-    """Reject CR/LF in a user-supplied header value (blocks header injection regardless
-    of interpreter version)."""
+    """Reject line breaks and other control characters (C0 except tab, DEL, C1, and the Unicode
+    line and paragraph separators) in a user-supplied header value: to, cc and subject."""
     if value is None:
         return value
-    if "\r" in value or "\n" in value:
-        raise ValueError(f"Illegal newline in '{field}'.")
+    if _HEADER_CONTROLS.search(value):
+        raise ValueError(f"Illegal line break or control character in '{field}'.")
     return value
+
+
+# --- reply threading headers (GML-08) --------------------------------------------------------------
+class ReplyHeaderError(ValueError):
+    """The original message's Message-ID is missing or outside the msg-id subset accepted here."""
+
+
+# A conservative subset of RFC 5322's msg-id: "<" dot-atom "@" dot-atom ">", ASCII, at most 985
+# characters (so "In-Reply-To: " plus it fits a 998-character line). CFWS, obsolete forms, quoted
+# local parts and domain literals are refused.
+_ATEXT = r"[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]"
+_DOT_ATOM = rf"{_ATEXT}+(?:\.{_ATEXT}+)*"
+_MSG_ID_RE = re.compile(rf"<{_DOT_ATOM}@{_DOT_ATOM}>")
+MSG_ID_MAX = 985
+REFERENCES_READ_MAX = 64 * 1024     # of the parent's References value
+REFERENCES_MAX_IDS = 20
+REFERENCES_FIELD_MAX = 8 * 1024     # "References: ", the ids, a fold per separator, the closing CR LF
+
+
+def valid_msg_id(value) -> str | None:
+    """One msg-id in the subset, after trimming surrounding whitespace, or None."""
+    v = value.strip() if isinstance(value, str) else ""
+    if len(v) <= MSG_ID_MAX and v.isascii() and _MSG_ID_RE.fullmatch(v):
+        return v
+    return None
+
+
+def _references_size(ids: list[str]) -> int:
+    return len("References: ") + sum(len(i) for i in ids) + 3 * max(0, len(ids) - 1) + 2
+
+
+def reply_references(parent_references: str, parent_id: str) -> list[str]:
+    """The draft's References: the ids in the parent's References that match the subset (read up
+    to 64 KiB; anything else is dropped), then the parent's Message-ID, duplicates removed in
+    order. At most 20 are kept: the first, the parent's, and the most recent ones between them.
+    Intermediate ids are then dropped, oldest first, until the field fits 8 KiB, counting every
+    separator as a fold, which bounds any folding the generator chooses."""
+    ids: list[str] = []
+    for token in (parent_references or "")[:REFERENCES_READ_MAX].split():
+        v = valid_msg_id(token)
+        if v and v not in ids:
+            ids.append(v)
+    if parent_id in ids:
+        ids.remove(parent_id)
+    ids.append(parent_id)
+    if len(ids) > REFERENCES_MAX_IDS:
+        ids = [ids[0]] + ids[-(REFERENCES_MAX_IDS - 1):]
+    while len(ids) > 2 and _references_size(ids) > REFERENCES_FIELD_MAX:
+        del ids[1]
+    return ids
 
 
 _BLOCK_START = re.compile(r"<(script|style)", re.I)
@@ -308,7 +363,10 @@ def create_draft(
     thread_id: str | None = None,
 ) -> tuple[dict, str]:
     """Create a draft. Returns (api_result, subject_actually_used) so callers can audit the
-    real subject (which is overridden to match the thread on replies)."""
+    real subject (which is overridden to match the thread on replies). For a reply, the
+    original's header values are untrusted input and are never copied: In-Reply-To and
+    References are rebuilt from validated msg-ids, and an original whose Message-ID is missing
+    or malformed raises ReplyHeaderError before anything is created."""
     svc = service(creds)
     _no_crlf(to, "to")
     _no_crlf(cc, "cc")
@@ -326,17 +384,18 @@ def create_draft(
             .execute()
         )
         oh = orig.get("payload", {}).get("headers", [])
+        parent_id = valid_msg_id(_header(oh, "Message-ID"))
+        if parent_id is None:
+            raise ReplyHeaderError("missing or malformed Message-ID")
         orig_subject = _header(oh, "Subject")
-        if orig_subject:  # force subject to match thread (sanitized; derived from existing mail)
-            base = re.sub(r"[\r\n]+", " ", re.sub(r"^(re:\s*)+", "", orig_subject, flags=re.I)).strip()
+        if orig_subject:  # force subject to match thread (cleaned; derived from existing mail)
+            base = re.sub(r"^(re:\s*)+", "", output.clean(orig_subject), flags=re.I).strip()
             subject = f"Re: {base}"
         else:
             _no_crlf(subject, "subject")
-        mid = _header(oh, "Message-ID")
-        if mid:
-            msg["In-Reply-To"] = mid
-            msg["References"] = (_header(oh, "References") + " " + mid).strip()
-        thread_id = thread_id or orig.get("threadId")
+        msg["In-Reply-To"] = parent_id
+        msg["References"] = " ".join(reply_references(_header(oh, "References"), parent_id))
+        thread_id = thread_id or orig.get("threadId")       # only with the validated headers above
     else:
         _no_crlf(subject, "subject")
     msg["To"] = to

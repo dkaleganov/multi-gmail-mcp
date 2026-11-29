@@ -437,9 +437,14 @@ def create_draft(
     it yourself in Gmail."""
     def work(a):
         reply = output.require_message_id(reply_to_message_id, "reply_to_message_id") if reply_to_message_id else None
-        d, used_subject = gmail.create_draft(
-            _creds(a), to=to, subject=subject, body=body, cc=cc, reply_to_message_id=reply
-        )
+        try:
+            d, used_subject = gmail.create_draft(
+                _creds(a), to=to, subject=subject, body=body, cc=cc, reply_to_message_id=reply
+            )
+        except gmail.ReplyHeaderError:
+            raise ToolError("reply-headers-invalid", "The original message's Message-ID is missing or malformed; no "
+                            "draft was created. Create the draft without reply_to_message_id for an unthreaded "
+                            "message.") from None
         did = output.draft_id(d.get("id")) or "unavailable"
         out = trusted(a["alias"], f"Draft created (id={did}). Review and send it from Gmail.")
         return out, {"to_len": len(to), "subj_len": len(used_subject), "body_len": len(body), "reply": bool(reply)}
