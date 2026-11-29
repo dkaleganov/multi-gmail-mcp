@@ -81,6 +81,16 @@ if MODE == "leftover":
 def handle(msg):
     global printed_full
     m, p, sid = msg.get("method"), msg.get("params") or {}, msg.get("sessionId")
+    if MODE == "aux-target" and REPORT:
+        with open(REPORT + ".methods", "a") as f:
+            f.write(json.dumps({"method": m, "sessionId": sid, "targetId": p.get("targetId"),
+                                "paramsSessionId": p.get("sessionId")}) + "\n")
+    if MODE == "aux-target" and m == "Target.closeTarget" and p.get("targetId") == "AUX1":
+        # as Chrome 158 does: closing the auto-attached frame target takes the page's render process down
+        reply(msg, {"success": True})
+        event("Target.detachedFromTarget", {"sessionId": "AUX-S", "targetId": "AUX1"}, "S1")
+        event("Target.targetDestroyed", {"targetId": "AUX1"})
+        return event("Inspector.detached", {"reason": "Render process gone."}, "S1")
     if MODE == "frozen" and m == "Page.setDocumentContent":
         while True:
             time.sleep(60)
@@ -131,6 +141,11 @@ def handle(msg):
             event("Browser.downloadWillBegin", {"url": "data:,x"})
         if MODE == "failrequest-error":
             event("Fetch.requestPaused", {"requestId": "R1", "request": {"url": "http://127.0.0.1:1/x"}}, sid)
+        if MODE == "aux-target":
+            # a frame's error page, auto-attached under the page and paused for the debugger
+            event("Target.targetCreated", {"targetInfo": {"targetId": "AUX1", "type": "iframe", "url": ""}})
+            event("Target.attachedToTarget", {"sessionId": "AUX-S", "waitingForDebugger": True,
+                                              "targetInfo": {"targetId": "AUX1", "type": "iframe", "url": ""}}, sid)
         if MODE == "event-flood":
             for _ in range(25000):
                 event("Page.lifecycleEvent", {"frameId": "F1", "name": "noise"}, sid)
@@ -155,11 +170,34 @@ def handle(msg):
                 val = min(w, 700)
             return reply(msg, {"result": {"type": "number", "value": val}})
         return reply(msg, {"result": {"type": "string", "value": "loading|1|loading" if MODE == "not-ready" else "complete|0|loaded"}})
+    if m == "Page.printToPDF" and MODE == "print-error-on-close":
+        # grow past the budget, then wait for the supervisor's Browser.close and fail the print call
+        # in flight, as Chrome does, before exiting
+        hog = []
+        for _ in range(12):
+            b = bytearray(32 * 1024 * 1024)
+            for i in range(0, len(b), 4096):
+                b[i] = 1
+            hog.append(b)
+            time.sleep(0.05)
+        globals()["_HOG"] = hog
+        os.set_blocking(3, True)
+        data = b""
+        while b"Browser.close" not in data:
+            chunk = os.read(3, 1 << 16)
+            if not chunk:
+                break
+            data += chunk
+        reply(msg, error="Printing failed")
+        os._exit(0)
     if m == "Page.printToPDF":
         globals().setdefault("_SCALES", []).append(p.get("scale"))
         if REPORT and p.get("scale") is not None:
             with open(REPORT + ".scales", "a") as f:
                 f.write(f"{p.get('scale')}\n")
+        if REPORT:
+            with open(REPORT + ".print", "a") as f:
+                f.write(json.dumps(p) + "\n")
         if "pageRanges" in p:
             n = int(p["pageRanges"])
             limit = PAGES + (100 if (MODE == "grow-after-print" and printed_full) else 0)

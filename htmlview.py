@@ -24,10 +24,18 @@ media/canvas elements. Every on* attribute and every javascript: (or other non-a
 URL is dropped. Remote images are never fetched (D10): only data: images survive, so a
 remote image renders blank.
 
+Sender CSS (GML-02): <style> elements are dropped with their content (a style warning is
+recorded), and the style attribute passes a property allowlist (_safe_style): no positioning,
+transforms, shadows, outlines, filters, url(), var() or calc(). The header block is drawn on its
+own layer above the body container, and shows the RAW SHA-256 a look-alike can't predict.
+Header-block values are shown without control or bidi characters (D15).
+
 The wrapped page puts the charset and the Content-Security-Policy meta element first in
 <head>, before any untrusted content; the escaped header block and the sanitized fragment
-go in <body>. The saved .html is exactly this page; opened later it keeps the sanitizing,
-the CSP, and the quarantine attribute, but NOT the renderer's engine controls.
+go in <body>. The CSP authorizes the server's own stylesheet by its SHA-256 (D11), allows the
+filtered inline style attributes, and blocks every font. The saved .html is exactly this page;
+opened later it keeps the sanitizing, the CSP, and the quarantine attribute, but NOT the
+renderer's engine controls.
 """
 from __future__ import annotations
 
@@ -59,9 +67,22 @@ HTMLParser = getattr(html.parser, "HTMLParser", object)
 _BufferedSubFile = getattr(email.feedparser, "BufferedSubFile", object)
 _BytesFeedParser = getattr(email.feedparser, "BytesFeedParser", object)
 
-RECIPE_VERSION = "v5-view-7"
-CSP = ("default-src 'none'; img-src data:; style-src 'unsafe-inline'; font-src data:; "
-       "form-action 'none'; base-uri 'none'")
+RECIPE_VERSION = "v5-view-8"
+# The page's Content-Security-Policy (D11). {style_hash} is the base64 SHA-256 of the exact text
+# of the page's only <style> element (UTF-8, the class prefix formatted in): that stylesheet is
+# the only one allowed. Inline style attributes are allowed after _safe_style; fonts never load.
+CSP_TEMPLATE = ("default-src 'none'; img-src data:; style-src 'sha256-{style_hash}'; "
+                "style-src-attr 'unsafe-inline'; font-src 'none'; form-action 'none'; base-uri 'none'")
+
+
+def style_hash(stylesheet: str) -> str:
+    """The CSP hash source value for one stylesheet's exact text."""
+    return base64.b64encode(hashlib.sha256(stylesheet.encode("utf-8")).digest()).decode("ascii")
+
+
+def csp_for(stylesheet: str) -> str:
+    """The page's CSP, authorizing exactly `stylesheet` (the server's)."""
+    return CSP_TEMPLATE.format(style_hash=style_hash(stylesheet))
 MAX_PAGE_BYTES = 20 * 1024 * 1024   # HTML plus inline images per render (C5 initial value)
 MAX_DEPTH = 20
 MAX_PARTS = 500                     # same MIME bound as the attachment enumerator (C5)
@@ -136,14 +157,14 @@ def _scrub(text: str) -> str:
 _ALLOWED = frozenset("""
 a abbr address article aside b bdi bdo big blockquote br caption center cite code col colgroup
 dd del details dfn div dl dt em figcaption figure font footer h1 h2 h3 h4 h5 h6 header hr i img
-ins kbd li main mark nav ol p pre q rp rt ruby s samp section small span strike strong style sub
+ins kbd li main mark nav ol p pre q rp rt ruby s samp section small span strike strong sub
 summary sup table tbody td tfoot th thead time tr tt u ul var wbr
 """.split())
 _VOID = frozenset("area base br col embed hr img input keygen link meta param source track wbr".split())
 _DROP_WITH_CONTENT = frozenset("""
 script noscript iframe frame frameset object applet template svg math title textarea select
 option optgroup datalist xmp noembed noframes plaintext canvas video audio picture portal dialog
-head-title output progress meter
+head-title output progress meter style
 """.split())
 _GLOBAL_ATTRS = frozenset("style class id title dir lang align valign width height bgcolor color border".split())
 _TAG_ATTRS = {
@@ -163,6 +184,122 @@ _DATA_IMAGE_RE = re.compile(      # parameters possessive: no backtracking state
     r"^data:image/(png|jpeg|jpg|gif|webp|bmp|svg\+xml)(?:;(?!base64,)[a-z0-9._=-]+)*+;base64,[A-Za-z0-9+/=]*$", re.I)
 _CONTROL_STRIP = re.compile(r"[\x00-\x20\x7f]+")
 _DATA_IMAGE_TYPES = {"image/png", "image/jpeg", "image/gif", "image/webp", "image/bmp", "image/svg+xml"}
+
+# --- the style attribute's allowlist (GML-02) ---------------------------------------------------------
+STYLE_MAX = 4096
+# a style attribute holding any of these is dropped whole: CSS escapes and comments split a
+# property name past a filter; the rest have no use in one declaration list
+_STYLE_BANNED = ("\\", "/*", "*/", "<", ">", "{", "}", "@", "&", "`")
+_SIDES = ("top", "right", "bottom", "left")
+STYLE_PROPERTIES = frozenset(
+    """color background background-color font font-family font-size font-style font-variant font-weight
+    line-height letter-spacing word-spacing text-align text-decoration text-decoration-line
+    text-decoration-color text-decoration-style text-indent text-transform vertical-align white-space
+    word-break overflow-wrap word-wrap direction display width min-width max-width height min-height
+    max-height box-sizing margin padding border border-width border-style border-color border-radius
+    border-collapse border-spacing float clear overflow overflow-x overflow-y visibility opacity
+    table-layout caption-side empty-cells list-style list-style-type list-style-position""".split()
+    + [f"margin-{s}" for s in _SIDES] + [f"padding-{s}" for s in _SIDES]
+    + [f"border-{s}" for s in _SIDES] + [f"border-{s}-{k}" for s in _SIDES for k in ("width", "style", "color")]
+    + [f"border-{v}-{h}-radius" for v in ("top", "bottom") for h in ("left", "right")])
+_DISPLAY_VALUES = frozenset("""none inline block inline-block table inline-table table-row table-cell
+table-row-group table-header-group table-footer-group table-caption table-column table-column-group
+list-item""".split())
+_SIGNED_OK = frozenset({"letter-spacing", "word-spacing"})
+_STYLE_NAME = re.compile(r"^[a-z][a-z-]*$")
+_STYLE_VALUE_CHARS = re.compile(r"^[A-Za-z0-9 #%.,'\"()+\-/]*$")
+_IMPORTANT = re.compile(r"\s*!\s*important\s*$", re.I)
+_FUNCTION = re.compile(r"([A-Za-z-]*)\(")
+_ALLOWED_FUNCTIONS = frozenset({"rgb", "rgba", "hsl", "hsla"})
+_NEGATIVE = re.compile(r"-[0-9.]")                  # a minus directly before a digit or a dot, anywhere
+
+
+def _split_outside_quotes(text: str, sep: str) -> list[str]:
+    out, cur, quote = [], [], None
+    for ch in text:
+        if quote:
+            cur.append(ch)
+            if ch == quote:
+                quote = None
+        elif ch in "'\"":
+            quote = ch
+            cur.append(ch)
+        elif ch == sep:
+            out.append("".join(cur))
+            cur = []
+        else:
+            cur.append(ch)
+    if quote:
+        return []                                    # an unbalanced quote: nothing is kept
+    out.append("".join(cur))
+    return out
+
+
+def _letters_ok(value: str) -> bool:
+    """Only ASCII letters, digits, spaces and # % . , ' " ( ) + - /, plus non-ASCII letters
+    (font names)."""
+    return all(_STYLE_VALUE_CHARS.match(ch) if ch.isascii() else ch.isalpha() for ch in value)
+
+
+def _safe_declaration(name: str, value: str) -> str | None:
+    name = name.strip().lower()
+    if not _STYLE_NAME.match(name) or name not in STYLE_PROPERTIES:
+        return None                                  # also every custom (--x) and vendor property
+    value = _IMPORTANT.sub("", value).strip()
+    if not value or not _letters_ok(value):
+        return None
+    depth = 0
+    for ch in value:                                 # parentheses only for one level of a function
+        depth += {"(": 1, ")": -1}.get(ch, 0)
+        if depth < 0 or depth > 1:
+            return None
+    if depth:
+        return None
+    fns = _FUNCTION.findall(value)
+    if value.count("(") != len(fns) or any(f.lower() not in _ALLOWED_FUNCTIONS for f in fns):
+        return None                                  # url(), var(), calc(), env(), attr(), gradients ...
+    if name not in _SIGNED_OK and _NEGATIVE.search(value):
+        return None
+    if name == "display" and value.lower() not in _DISPLAY_VALUES:
+        return None
+    return f"{name}: {value}"
+
+
+def _safe_style(value: str) -> str | None:
+    """The style attribute through the allowlist: allowed properties only, with plain values;
+    the kept declarations re-serialized (`name: value`, joined by `; `), or None."""
+    if len(value) > STYLE_MAX or any(b in value for b in _STYLE_BANNED):
+        return None
+    value = re.sub(r"[\t\n\r\f ]+", " ", value)
+    kept = []
+    for decl in _split_outside_quotes(value, ";"):
+        if not decl.strip():
+            continue
+        parts = _split_outside_quotes(decl, ":")
+        if len(parts) < 2:
+            continue
+        name, rest = parts[0], ":".join(parts[1:])
+        if len(parts) > 2:
+            continue                                 # a second ":" outside quotes: not a plain value
+        d = _safe_declaration(name, rest)
+        if d is not None:
+            kept.append(d)
+    return "; ".join(kept) or None
+
+
+# --- header-block values (D15) ------------------------------------------------------------------------
+# C0 and C1 controls and the bidi controls are removed from the five header-block values, and
+# runs of whitespace collapsed, before escaping. renderer.py removes the same set from the PDF's
+# provenance lines (a test checks that the two sets are equal).
+HEADER_STRIP = "\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069"
+_HEADER_STRIP_RE = re.compile(f"[{HEADER_STRIP}]")
+_WHITESPACE_RUN = re.compile(r"\s+")
+
+
+def header_display(value: str) -> str:
+    """A header value as the header block shows it."""
+    v = _WHITESPACE_RUN.sub(" ", value or "")
+    return _WHITESPACE_RUN.sub(" ", _HEADER_STRIP_RE.sub("", v)).strip()
 
 
 # --- parsing ----------------------------------------------------------------------------------------
@@ -861,6 +998,8 @@ class _Sanitizer(HTMLParser):
                 self.skip_depth += 1
             return
         if tag in _DROP_WITH_CONTENT:
+            if tag == "style":
+                self.warnings.append("styles-removed")
             if tag not in _VOID and not self_closing:
                 self.skip_tag, self.skip_depth = tag, 1
             return
@@ -898,8 +1037,6 @@ class _Sanitizer(HTMLParser):
 
     def _attrs(self, tag, attrs) -> str | None:
         allowed = _GLOBAL_ATTRS | _TAG_ATTRS.get(tag, frozenset())
-        if tag == "style":
-            return ""
         parts = []
         seen: set[str] = set()
         for name, value in attrs:
@@ -920,8 +1057,8 @@ class _Sanitizer(HTMLParser):
                 if value is None:
                     continue
             elif name == "style":
-                low = _CONTROL_STRIP.sub("", value).lower()
-                if "expression(" in low or "javascript:" in low or "-moz-binding" in low or "behavior:" in low:
+                value = _safe_style(value)
+                if value is None:
                     continue
             parts.append(f' {name}="{html.escape(value, quote=True)}"')
         return "".join(parts)
@@ -960,9 +1097,6 @@ class _Sanitizer(HTMLParser):
         if self.skip_tag is not None:
             return
         data = _scrub(data)
-        if self.stack and self.stack[-1] == "style":
-            self._emit(data.replace("<", ""))  # raw text: no "<" means no "</style" breakout
-            return
         self._emit(html.escape(data, quote=False))
 
     def handle_comment(self, data):
@@ -1068,7 +1202,7 @@ def sanitize_html(source: str, cids: CidScope, used: dict, warnings: list[str], 
     digits (over U+10FFFF, so U+FFFD) as 65533: Python refuses to convert over 4,300 digits."""
     if source.count("&") > MAX_ENTITIES:
         raise ViewError("html-too-complex")
-    if "&#" in source:   # also inside raw text (a style's CSS may read "&#65;" for "&#0065;": harmless)
+    if "&#" in source:   # also inside raw text, which is dropped with its element
         source = _LONG_DECIMAL_REF.sub("&#65533", _DECIMAL_REF_ZEROS.sub("&#", source))
     s = _Sanitizer(cids, used, warnings, budget, collect_only, embedded)
     s.feed(source)
@@ -1229,12 +1363,16 @@ def _class_prefix(raw_sha: str) -> str:
     return "gmcp" + raw_sha[:10]
 
 
+# The header block is its own layer, painted above the body container (one stacking context
+# below it): glyph ink that a sender's content paints outside its line box can't cover it.
 _HEADER_CSS = """
-.{p}-hdr{{font:13px/1.45 -apple-system,Helvetica,Arial,sans-serif;color:#111;background:#f4f4f4;
-border:1px solid #ccc;padding:10px 12px;margin:0 0 14px 0}}
+.{p}-hdr{{position:relative;z-index:1;font:13px/1.45 -apple-system,Helvetica,Arial,sans-serif;color:#111;
+background:#f4f4f4;border:1px solid #ccc;padding:10px 12px;margin:0 0 14px 0}}
+.{p}-body{{position:relative;z-index:0}}
 .{p}-hdr td{{padding:1px 8px 1px 0;vertical-align:top}}
 .{p}-hdr td.{p}-k{{font-weight:600;white-space:nowrap}}
 .{p}-auth{{font-size:11px;color:#444}}
+.{p}-sha td{{font:11px/1.45 Menlo,monospace;color:#333}}
 .{p}-plain{{white-space:pre-wrap;font:13px/1.45 Menlo,monospace}}
 pre,code,tt,kbd,samp,xmp,listing{{white-space:pre-wrap!important;overflow-wrap:anywhere!important}}
 """
@@ -1455,14 +1593,16 @@ def build_view(raw: bytes) -> View:
         raise ViewError("html-too-large")
     _check(deadline)
     rows = "".join(
-        f'<tr><td class="{p}-k">{k}:</td><td>{html.escape(v, quote=True)}</td></tr>'
+        f'<tr><td class="{p}-k">{k}:</td><td>{html.escape(header_display(v), quote=True)}</td></tr>'
         for k, v in hdrs.items() if v or k in ("From", "Date", "Subject"))
+    rows += f'<tr class="{p}-sha"><td class="{p}-k">RAW SHA-256:</td><td>{raw_sha}</td></tr>'
+    stylesheet = _HEADER_CSS.format(p=p)
     page = (
         "<!DOCTYPE html>\n<html><head>"
         '<meta charset="utf-8">'
-        f'<meta http-equiv="Content-Security-Policy" content="{html.escape(CSP, quote=True)}">'
+        f'<meta http-equiv="Content-Security-Policy" content="{html.escape(csp_for(stylesheet), quote=True)}">'
         f"<title>{html.escape(title, quote=False)}</title>"
-        f"<style>{_HEADER_CSS.format(p=p)}</style>"
+        f"<style>{stylesheet}</style>"
         "</head><body>"
         f'<div class="{p}-hdr"><table>{rows}</table>'
         f'<div class="{p}-auth">{html.escape(auth, quote=False)}</div></div>'
@@ -1471,7 +1611,7 @@ def build_view(raw: bytes) -> View:
     ).encode("utf-8")
     if len(page) > MAX_PAGE_BYTES:
         raise ViewError("html-too-large")
-    key_inputs = {"recipe": RECIPE_VERSION, "csp": CSP, "raw_sha256": raw_sha, "body": body_info,
+    key_inputs = {"recipe": RECIPE_VERSION, "csp": CSP_TEMPLATE, "raw_sha256": raw_sha, "body": body_info,
                   "body_sha256": shas, "cids": cid_digest, "headers": hdrs, "auth": auth}
     inputs_key = hashlib.sha256(json.dumps(key_inputs, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
     return View(page=page, title=title, headers=hdrs, body_part=body_info, warnings=sorted(set(warnings)),

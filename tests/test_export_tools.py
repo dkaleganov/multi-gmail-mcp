@@ -166,6 +166,26 @@ class ExportToolTests(unittest.TestCase):
         again = self.s.export_email("alpha", mid, formats=["eml", "html"])
         self.assertIn("already-present=2", trusted_part(again))
 
+    def test_export_email_passes_the_message_provenance_to_the_renderer(self):
+        import renderer
+        from unittest import mock
+        raw = M.plain(subject="Receipt", sender="Store <store@example.test>")
+        mid = self.f.add_message(raw)
+        seen = []
+
+        def fake_render(fd, page, settings, ready, *, provenance):
+            seen.append(provenance)
+            raise renderer.RenderFailure("failed", "render-failed")
+        ready = renderer.Readiness(True, "ready", chrome_path="/nonexistent", chrome_version="Google Chrome 1.2.3.4")
+        with mock.patch.object(renderer, "readiness", lambda st, **k: ready), \
+                mock.patch.object(renderer, "render_to_temp", fake_render):
+            self.s.export_email("alpha", mid, formats=["pdf"])
+        self.assertEqual(len(seen), 1)
+        import htmlview
+        v = htmlview.build_view(raw)
+        self.assertEqual(seen[0], renderer.Provenance(from_=v.headers["From"], date=v.headers["Date"],
+                                                      raw_sha256=hashlib.sha256(raw).hexdigest()))
+
     def test_export_email_default_formats_never_write_unrequested_html(self):
         mid = self.f.add_message(M.plain())
         out = self.s.export_email("alpha", mid)

@@ -19,6 +19,9 @@ import renderer
 import runtime
 
 FAKE = support.REPO / "tests" / "fake_chrome.py"
+# (looked up so that this module still loads against a renderer without provenance)
+SYNTH = getattr(renderer, "Provenance", lambda **k: None)(
+    from_="Synthetic Sender <sender@example.test>", date="Mon, 5 Oct 2026 10:00:00 +0000", raw_sha256="ab" * 32)
 
 
 def wrapper(mode: str) -> str:
@@ -62,6 +65,7 @@ class MemSink:
 def render(mode, page=b"<html><body>x</body></html>", **kw):
     st = kw.pop("st", None) or settings()
     sink = kw.pop("sink", None) or MemSink()
+    kw.setdefault("provenance", SYNTH)
     t0 = time.monotonic()
     with locks.render_lock(30):
         try:
@@ -320,6 +324,48 @@ class TransportAndSupervisorTests(unittest.TestCase):
         self.assertIsNotNone(m.kill_latency)
         self.assertCleaned(rep)
 
+    def _aux(self, **kw):
+        report = support.scratch("aux") / "r.json"
+        code, rep, sink, _ = render("aux-target", extra_args=(f"--report={report}",), **kw)
+        sent = [json.loads(x) for x in open(str(report) + ".methods").read().splitlines()]
+        return code, rep, sink, sent
+
+    def assertAuxLeftPaused(self, sent):
+        for c in sent:
+            self.assertFalse(c["method"] == "Target.closeTarget" and c["targetId"] == "AUX1", c)
+            self.assertNotIn(c["method"], ("Runtime.runIfWaitingForDebugger", "Target.detachFromTarget"), c)
+            self.assertNotEqual(c["sessionId"], "AUX-S", c)
+
+    def test_an_auto_attached_target_is_left_paused_so_the_page_session_survives(self):
+        code, rep, sink, sent = self._aux(ablate=renderer.Ablations(observe_only=True))
+        self.assertEqual(code, "ok")                     # the page session stayed attached to the end
+        self.assertIn("auxiliary-target", rep.violations)
+        self.assertAuxLeftPaused(sent)
+
+    def test_an_auto_attached_target_fails_a_production_render(self):
+        code, rep, sink, sent = self._aux()
+        self.assertEqual(code, "isolation-violation")
+        self.assertFalse(sink.called)
+        self.assertAuxLeftPaused(sent)
+        self.assertCleaned(rep)
+
+    def test_a_print_call_failing_after_the_supervisor_trips_reports_the_budget(self):
+        st = settings(memory_budget_mb=150, scratch_budget_mb=4096, monitor_interval_ms=50)
+        code, rep, sink, _ = render("print-error-on-close", st=st)
+        self.assertEqual(code, "memory-budget-exceeded")
+        self.assertFalse(sink.called)
+        self.assertCleaned(rep)
+
+    def test_only_supervised_failures_take_the_supervisors_reason(self):
+        RF = renderer.RenderFailure
+        for code in ("pipe-closed", "print-error", "stream-error", "render-failed", "target-destroyed"):
+            self.assertEqual(renderer._attributed(RF("failed", code), "memory-budget-exceeded").code,
+                             "memory-budget-exceeded", code)
+            self.assertEqual(renderer._attributed(RF("failed", code), None).code, code)
+        self.assertEqual(renderer._attributed(RF("failed", "isolation-violation"), "render-timeout").code,
+                         "isolation-violation")
+        self.assertEqual(renderer._attributed(RF("refused", "too-many-pages"), "render-timeout").code, "too-many-pages")
+
     def test_scratch_budget_trips(self):
         st = settings(memory_budget_mb=4096, scratch_budget_mb=16, monitor_interval_ms=50)
         code, rep, sink, _ = render("scratch-hog", st=st)
@@ -394,6 +440,120 @@ class ReadinessTests(unittest.TestCase):
         self.assertTrue(s.label_admin)
         self.assertEqual(s.label_delete_max_messages, 10000)
         self.assertEqual(config.parse_pdf({"render_timeout_seconds": 60}).problems, ["pdf-timeout-invalid"])
+
+
+class ProvenanceTemplateTests(unittest.TestCase):
+    """GML-02: every PDF page prints From, Date and the RAW SHA-256 outside the page's CSS."""
+
+    def tearDown(self):
+        support.assert_isolated(self)
+
+    def _prints(self, **kw):
+        report = support.scratch("prints") / "r.json"
+        code, rep, sink, _ = render("normal", extra_args=(f"--report={report}",), **kw)
+        self.assertEqual(code, "ok")
+        return [json.loads(x) for x in open(str(report) + ".print").read().splitlines()]
+
+    def test_every_print_call_carries_both_templates(self):
+        calls = self._prints()
+        self.assertGreaterEqual(len(calls), 3)                       # two page probes and the print
+        self.assertTrue(any("pageRanges" in c for c in calls) and any("pageRanges" not in c for c in calls))
+        for c in calls:
+            self.assertIs(c["displayHeaderFooter"], True)
+            self.assertEqual(c["headerTemplate"], renderer.header_template(SYNTH))
+            self.assertEqual(c["footerTemplate"], renderer.footer_template(SYNTH))
+            self.assertEqual((c["marginTop"], c["marginBottom"], c["marginLeft"], c["marginRight"]), (0.6, 0.6, 0.4, 0.4))
+        self.assertEqual(renderer.PRINTABLE_WIDTH_PX, 739)
+
+    def test_templates_hold_the_cleaned_escaped_values(self):
+        prov = renderer.Provenance(from_='Ev\u202eil "<b>x</b>"\u2066 \x07Name\x85 <e@example.test>',
+                                   date="Mon,\t5 Oct 2026\u200f 10:00", raw_sha256="cd" * 32)
+        head, foot = renderer.header_template(prov), renderer.footer_template(prov)
+        self.assertIn("From: Evil &quot;&lt;b&gt;x&lt;/b&gt;&quot; Name &lt;e@example.test&gt;", head)
+        self.assertIn("Date: Mon, 5 Oct 2026 10:00", head)
+        self.assertIn("RAW SHA-256 " + "cd" * 32, foot)
+        self.assertIn('page <span class="pageNumber"></span> of <span class="totalPages"></span>', foot)
+        import re as _re
+        for tmpl in (head, foot):
+            self.assertIsNone(_re.search(r'class="(title|url|date)"', tmpl))
+            self.assertIsNone(_re.search(f"[{renderer.PROVENANCE_STRIP}]", tmpl))
+        self.assertEqual(head.count("text-overflow:ellipsis"), 2)
+
+    def test_long_values_are_cut(self):
+        prov = renderer.Provenance(from_="F" * 400, date="D" * 200, raw_sha256="ef" * 32)
+        self.assertEqual(renderer.provenance_text(prov.from_, renderer.FROM_MAX), "F" * 160)
+        self.assertIn("From: " + "F" * 160 + "</div>", renderer.header_template(prov))
+        self.assertIn("Date: " + "D" * 80 + "</div>", renderer.header_template(prov))
+
+    def test_render_without_provenance_raises_before_chrome_starts(self):
+        def no_spawn(*a, **k):
+            raise AssertionError("Chrome was spawned")
+        with mock.patch.object(renderer, "spawn_chrome", no_spawn):
+            with locks.render_lock(30):
+                with self.assertRaises(TypeError):
+                    renderer.render(b"<p>x</p>", settings(), wrapper("normal"), MemSink())
+                with self.assertRaises(TypeError):
+                    renderer.render(b"<p>x</p>", settings(), wrapper("normal"), MemSink(), provenance={"from_": "x"})
+            ready = renderer.Readiness(True, "ready", chrome_path=wrapper("normal"), chrome_version="x")
+            with self.assertRaises(TypeError):
+                renderer.render_to_temp(0, b"<p>x</p>", settings(), ready)
+        with self.assertRaises(ValueError):
+            renderer.Provenance(from_="a", date="b", raw_sha256="not-a-sha")
+
+    def test_production_passes_no_ablations(self):
+        seen = {}
+
+        def fake_render(page, st, chrome, sink, **kw):
+            seen.update(kw)
+            raise renderer.RenderFailure("failed", "render-failed")
+        ready = renderer.Readiness(True, "ready", chrome_path=wrapper("normal"), chrome_version="x")
+        with mock.patch.object(renderer, "render", fake_render):
+            with self.assertRaises(renderer.RenderFailure):
+                renderer.render_to_temp(0, b"<p>x</p>", settings(), ready, provenance=SYNTH)
+        self.assertIs(seen["provenance"], SYNTH)
+        self.assertNotIn("ablate", seen)
+
+    def test_strip_set_matches_the_header_block(self):
+        import htmlview
+        self.assertEqual(renderer.PROVENANCE_STRIP, htmlview.HEADER_STRIP)
+        probe = [chr(c) for c in range(0, 0x250)] + [chr(c) for c in range(0x2000, 0x2070)] + ["\u061c", "\ufeff"]
+        for ch in probe:
+            v = f"a{ch}b"
+            self.assertEqual(renderer.provenance_text(v, 99), htmlview.header_display(v), repr(ch))
+
+    def test_print_parameters_and_gate_only_overrides(self):
+        p = renderer.print_params(SYNTH, 0.5)
+        # measured on Chrome 158 by the render gates (P6): the templates keep their size at any print scale
+        self.assertIs(renderer.TEMPLATES_SHRINK_WITH_SCALE, False)
+        self.assertIn("font-size:8px", p["headerTemplate"])
+        with mock.patch.object(renderer, "TEMPLATES_SHRINK_WITH_SCALE", True):
+            self.assertIn("font-size:16px", renderer.print_params(SYNTH, 0.5)["headerTemplate"])
+            off = renderer.print_params(SYNTH, 0.5, renderer.Ablations(no_template_compensation=True))
+            self.assertIn("font-size:8px", off["headerTemplate"])
+        with mock.patch.object(renderer, "TEMPLATES_SHRINK_WITH_SCALE", False):
+            self.assertIn("font-size:8px", renderer.print_params(SYNTH, 0.5)["footerTemplate"])
+        ov = renderer.print_params(SYNTH, 1, renderer.Ablations(header_template="<b>H</b>", footer_template="<b>F</b>"))
+        self.assertEqual((ov["headerTemplate"], ov["footerTemplate"]), ("<b>H</b>", "<b>F</b>"))
+        self.assertTrue(p["displayHeaderFooter"])
+
+    def test_templates_cover_their_bands(self):
+        head, foot = renderer.header_template(SYNTH), renderer.footer_template(SYNTH)
+        for tmpl, edge in ((head, "top"), (foot, "bottom")):
+            self.assertTrue(tmpl.startswith(f'<div style="position:absolute;{edge}:0;left:0;width:100%;height:0.6in;'))
+            self.assertIn("background:#fff;-webkit-print-color-adjust:exact;print-color-adjust:exact", tmpl)
+            self.assertIn('<div style="position:relative;', tmpl)          # the lines paint above the band
+        self.assertEqual(renderer.BAND_IN, renderer.PRINT_PARAMS["marginTop"])
+        self.assertEqual(renderer.BAND_IN, renderer.PRINT_PARAMS["marginBottom"])
+
+    def test_docs_say_only_the_visible_bands_are_guaranteed(self):
+        for doc in ("README.md", "SECURITY.md"):
+            text = " ".join((support.REPO / doc).read_text().split())
+            with self.subTest(doc=doc):
+                self.assertIn("visibly show is guaranteed", text)
+                self.assertIn("the PDF's text layer can still hold hidden sender text in the margins", text)
+
+    def test_recipe_changed(self):
+        self.assertEqual(renderer.RENDER_RECIPE, "v5-render-3")
 
 
 class PdfExportIntegrationTests(unittest.TestCase):

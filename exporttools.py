@@ -374,9 +374,12 @@ def export_email(creds, a: dict, roots: dict, pdf_settings, message_id, formats=
                         "recipe": renderer.RENDER_RECIPE, "max_pages": pdf_settings.max_pages,
                         "warnings": view.warnings, "body": view.body_part}
 
-            def produce_pdf(fd, _ready=ready, _meta=pdf_meta):
+            prov = renderer.Provenance(from_=view.headers.get("From") or "", date=view.headers.get("Date") or "",
+                                       raw_sha256=raw_sha)
+
+            def produce_pdf(fd, _ready=ready, _meta=pdf_meta, _prov=prov):
                 try:
-                    tf = renderer.render_to_temp(fd, view.page, pdf_settings, _ready)
+                    tf = renderer.render_to_temp(fd, view.page, pdf_settings, _ready, provenance=_prov)
                 except renderer.RenderFailure as rf:
                     raise exports.ProduceError(rf.state, rf.code) from None
                 _meta["scale"] = getattr(tf, "render_scale", None)   # recorded in the manifest

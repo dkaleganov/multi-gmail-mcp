@@ -16,15 +16,23 @@ Pipeline, all under the host render lock (one render per host across processes):
   load      Page.setDocumentContent into about:blank (a load strategy, not a proof).
   police    Events are processed continuously. After content is loaded, only an allowlist
             of benign events passes; frames, navigation (including same-document), downloads,
-            new targets, dialogs, crashes, and anything unknown fail the render. Every paused
-            request is failed and every Fetch.failRequest reply is checked.
+            new targets, dialogs, crashes, and anything unknown fail the render. An auto-attached
+            target stays paused and is never closed, so the page session (and its interception)
+            stays attached. Every paused request is failed and every Fetch.failRequest reply is
+            checked.
   ready     Load event, then a bounded poll (isolated world, prototype getters) until the
             document is complete, every <img> is complete, and fonts are loaded.
   D14       printToPDF of page max_pages+1: only the exact error "Page range exceeds page
             count" means the document fits; success means too many pages (refused); any
             other error fails. Re-checked after the full print.
   print     printToPDF(ReturnAsStream); IO.read in bounded chunks, decoded bytes counted and
-            rejected at the first budget violation; IO.close.
+            rejected at the first budget violation; IO.close. Every printToPDF call (the D14
+            probes too) carries the provenance templates (GML-02): each page's top margin
+            prints the message's From and Date, its bottom margin the RAW SHA-256 and the page
+            number, outside the page's CSS, each on an opaque band that covers its whole margin.
+            Chrome paints the templates above the page, so ink from the message (glyphs
+            overflowing a line, an over-tall line sliced across pages) can't show in the bands;
+            its text can still sit, hidden, in the PDF's text layer there.
   validate  %PDF- header, startxref/%%EOF trailer, xref offset in range and pointing at an
             xref table or object. A %PDF- prefix alone is not proof of completeness.
   supervise An independent thread enforces the whole-render deadline (work deadline =
@@ -60,7 +68,7 @@ import locks
 import procinfo
 import runtime
 
-RENDER_RECIPE = "v5-render-2"
+RENDER_RECIPE = "v5-render-3"
 OVERFLOW_ERROR = "Page range exceeds page count"
 GRACE_SECONDS = 5.0            # shutdown grace, INSIDE the whole-render budget
 RENDER_LOCK_WAIT = 60.0
@@ -88,15 +96,111 @@ FLAGS = (
 )
 
 PRINT_PARAMS = {
-    "printBackground": True, "displayHeaderFooter": False, "preferCSSPageSize": False,
+    "printBackground": True, "displayHeaderFooter": True, "preferCSSPageSize": False,
     "landscape": False, "scale": 1, "paperWidth": 8.5, "paperHeight": 11,
-    "marginTop": 0.4, "marginBottom": 0.4, "marginLeft": 0.4, "marginRight": 0.4,
+    "marginTop": 0.6, "marginBottom": 0.6, "marginLeft": 0.4, "marginRight": 0.4,
     "generateTaggedPDF": False, "generateDocumentOutline": False, "transferMode": "ReturnAsStream",
 }
 
+# --- provenance templates (GML-02) -----------------------------------------------------------------
+# The same set htmlview.HEADER_STRIP removes from the header block (D15): C0 and C1 controls and
+# the bidi controls. A test checks that the two sets are equal.
+PROVENANCE_STRIP = "\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069"
+_PROVENANCE_STRIP_RE = re.compile(f"[{PROVENANCE_STRIP}]")
+_WHITESPACE_RUN = re.compile(r"\s+")
+FROM_MAX = 160
+DATE_MAX = 80
+TEMPLATE_FONT_PX = 8
+_SHA_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+@dataclass(frozen=True)
+class Provenance:
+    """What every PDF page prints outside the page's CSS: the message's From and Date at the
+    top, and the SHA-256 of its RAW bytes at the bottom."""
+    from_: str
+    date: str
+    raw_sha256: str
+
+    def __post_init__(self):
+        if not isinstance(self.from_, str) or not isinstance(self.date, str):
+            raise TypeError("provenance From and Date must be text")
+        if not isinstance(self.raw_sha256, str) or not _SHA_RE.match(self.raw_sha256):
+            raise ValueError("provenance needs the RAW SHA-256 as 64 lowercase hex digits")
+
+
+def provenance_text(value: str, limit: int) -> str:
+    """A provenance value as the templates print it: the strip set removed, whitespace
+    collapsed, cut at `limit` characters (not yet escaped)."""
+    v = _WHITESPACE_RUN.sub(" ", value or "")
+    v = _WHITESPACE_RUN.sub(" ", _PROVENANCE_STRIP_RE.sub("", v)).strip()
+    return v[:limit]
+
+
+def _esc(value: str) -> str:
+    import html
+    return html.escape(value, quote=True)
+
+
+_LINE = ("display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin:0;padding:0;"
+         "line-height:1.25")
+BAND_IN = 0.6          # the top and bottom margins (PRINT_PARAMS), each covered by its template's band
+
+
+def _band(edge: str) -> str:
+    """An opaque box over the whole margin band. The maintainer approved it on 2026-11-29, after the
+    render gates showed message ink reaching the bands on Chrome 158 (P8)."""
+    return (f'<div style="position:absolute;{edge}:0;left:0;width:100%;height:{BAND_IN}in;margin:0;padding:0;'
+            'background:#fff;-webkit-print-color-adjust:exact;print-color-adjust:exact"></div>')
+
+
+def _box(font_px: float) -> str:
+    return (f"position:relative;width:100%;box-sizing:border-box;padding:0 0.4in;margin:0;"
+            f"font-family:-apple-system,Helvetica,Arial,sans-serif;font-size:{font_px:g}px;color:#000")
+
+
+def header_template(prov: Provenance, font_px: float = TEMPLATE_FONT_PX) -> str:
+    """Two lines, each clipped with an ellipsis: From and Date, over the top band. No title, url
+    or date class."""
+    return (f'{_band("top")}<div style="{_box(font_px)}"><div style="{_LINE}">From: '
+            f'{_esc(provenance_text(prov.from_, FROM_MAX))}</div><div style="{_LINE}">Date: '
+            f'{_esc(provenance_text(prov.date, DATE_MAX))}</div></div>')
+
+
+def footer_template(prov: Provenance, font_px: float = TEMPLATE_FONT_PX) -> str:
+    """The RAW SHA-256 and the page number, over the bottom band."""
+    return (f'{_band("bottom")}<div style="{_box(font_px)}"><div style="{_LINE}">RAW SHA-256 {prov.raw_sha256}</div>'
+            f'<div style="{_LINE}">page <span class="pageNumber"></span> of <span class="totalPages"></span>'
+            f'</div></div>')
+
+
+# Whether Chrome shrinks the header and footer templates with the print scale, as measured by
+# the render gates (provenance, P6) on the release Chrome. When it does, the template font size
+# is divided by the scale, so the provenance lines keep their size on scaled pages.
+TEMPLATES_SHRINK_WITH_SCALE = False
+
+
+def print_params(prov: Provenance, scale: float, ablate=None) -> dict:
+    """The parameters of every printToPDF call of one render: the provenance templates (at a
+    font size divided by the print scale when TEMPLATES_SHRINK_WITH_SCALE), unless a gate-only
+    Ablations field replaces a template or turns that compensation off."""
+    compensate = TEMPLATES_SHRINK_WITH_SCALE and not (ablate is not None and ablate.no_template_compensation)
+    font = TEMPLATE_FONT_PX / scale if compensate else TEMPLATE_FONT_PX
+    head = header_template(prov, font)
+    foot = footer_template(prov, font)
+    if ablate is not None and ablate.header_template is not None:
+        head = ablate.header_template
+    if ablate is not None and ablate.footer_template is not None:
+        foot = ablate.footer_template
+    return {**PRINT_PARAMS, "scale": scale, "headerTemplate": head, "footerTemplate": foot}
+
 _INTERNAL_SCHEMES = ("chrome://", "chrome-untrusted://", "devtools://", "chrome-extension://", "chrome-search://")
 # what the pipe reports once the supervisor has stopped Chrome: the supervisor's reason is the cause
-_SUPERVISED_CODES = ("pipe-closed", "cdp-timeout", "control-not-acknowledged", "pipe-write-stalled")
+_SUPERVISED_CODES = ("pipe-closed", "cdp-timeout", "control-not-acknowledged", "pipe-write-stalled",
+                     # a call in flight that Chrome answers with an error, or its page target dying, once the
+                     # supervisor has asked it to close (seen on Chrome 158 during printToPDF)
+                     "print-error", "print-no-stream", "stream-error", "measure-failed", "render-failed",
+                     "renderer-crashed", "target-destroyed", "target-detached")
 _INTERNAL_TYPES = {"browser", "browser_ui", "tab"}
 _ALLOWED_PAGE_EVENTS = {"Page.domContentEventFired", "Page.loadEventFired", "Page.lifecycleEvent",
                         "Page.frameStartedLoading", "Page.frameStoppedLoading", "Page.frameResized"}
@@ -131,6 +235,15 @@ class RenderFailure(Exception):
     def __init__(self, state: str, code: str, detail: str | None = None):
         super().__init__(code)
         self.state, self.code, self.detail = state, code, detail
+
+
+def _attributed(rf: RenderFailure, supervisor_reason: str | None) -> RenderFailure:
+    """A failure the pipe or the page reports once the supervisor has stopped Chrome is the
+    supervisor's: its reason (a budget, the deadline, a cancel) is the cause. Refusals and every
+    other code, isolation violations included, keep their own code."""
+    if supervisor_reason and rf.state == "failed" and rf.code in _SUPERVISED_CODES:
+        return RenderFailure("failed", supervisor_reason, rf.detail)
+    return rf
 
 
 class _Cancelled(Exception):
@@ -667,6 +780,11 @@ class Ablations:
     resolver: str | None = None
     observe_only: bool = False        # record isolation violations instead of failing
     navigate_url: str | None = None   # load by navigation (file-origin positive control)
+    # print controls (render gates): replace a provenance template, or print the templates
+    # without the print-scale compensation
+    header_template: str | None = None
+    footer_template: str | None = None
+    no_template_compensation: bool = False
 
 
 @dataclass
@@ -809,13 +927,11 @@ class _Session:
             info = params.get("targetInfo") or {}
             if method == "Target.attachedToTarget":
                 if sid is not None and sid == self.page_session:
-                    # an auxiliary target auto-attached under our page: close and reject it
-                    tid = info.get("targetId")
-                    if tid:
-                        try:
-                            self._send("Target.closeTarget", {"targetId": tid}, None, self.sup.work_deadline)
-                        except RenderFailure:
-                            pass
+                    # An auxiliary target auto-attached under our page (a frame's error page, say)
+                    # is rejected and left paused by wait-on-start: never resumed, detached or
+                    # closed. Closing one takes the page's render process down on Chrome 158, and
+                    # with it the page session and its Fetch interception, so a request still in
+                    # flight would leave uninspected.
                     self._violation("auxiliary-target")
                 return
             if method == "Target.detachedFromTarget":
@@ -904,11 +1020,15 @@ def _write_owner(rdir: str, pgid: int | None) -> None:
         os.close(fd)
 
 
-def render(page: bytes, settings, chrome: str, sink, *, chrome_version_expected: str | None = None,
-           ablate: Ablations | None = None, record_events: bool = False, inspect=None,
-           extra_args: tuple = (), cancel: threading.Event | None = None) -> RenderReport:
-    """Render `page` (the wrapped HTML) and stream the PDF into sink(chunks). The caller
-    must hold the render lock. Raises RenderFailure (report attached as .report)."""
+def render(page: bytes, settings, chrome: str, sink, *, provenance: Provenance,
+           chrome_version_expected: str | None = None, ablate: Ablations | None = None,
+           record_events: bool = False, inspect=None, extra_args: tuple = (),
+           cancel: threading.Event | None = None) -> RenderReport:
+    """Render `page` (the wrapped HTML) and stream the PDF into sink(chunks); every page
+    prints `provenance`. The caller must hold the render lock. Raises RenderFailure (report
+    attached as .report)."""
+    if not isinstance(provenance, Provenance):
+        raise TypeError("render() needs the message's Provenance")
     ablate = ablate or Ablations()
     report = RenderReport()
     budget = float(settings.render_timeout_seconds)
@@ -934,7 +1054,8 @@ def render(page: bytes, settings, chrome: str, sink, *, chrome_version_expected:
     failure: RenderFailure | None = None
     try:
         try:
-            report.sink_result = _drive(s, page, settings, sink, ablate, inspect, chrome_version_expected, report)
+            report.sink_result = _drive(s, page, settings, sink, ablate, inspect, chrome_version_expected, report,
+                                        provenance)
         except _Cancelled as c:
             raise RenderFailure("failed", sup.reason or str(c)) from None
         except _CDPError:
@@ -952,8 +1073,7 @@ def render(page: bytes, settings, chrome: str, sink, *, chrome_version_expected:
         except Exception:   # e.g. a malformed DevTools reply: fail closed, never escape
             raise RenderFailure("failed", "render-failed") from None
     except RenderFailure as rf:
-        if sup.reason and rf.code in _SUPERVISED_CODES:
-            rf = RenderFailure("failed", sup.reason, rf.detail)
+        rf = _attributed(rf, sup.reason)
         failure = rf
         report.failure = rf.code
     finally:
@@ -978,7 +1098,8 @@ def render(page: bytes, settings, chrome: str, sink, *, chrome_version_expected:
     return report
 
 
-def _drive(s: _Session, page: bytes, settings, sink, ablate: Ablations, inspect, expected_version, report):
+def _drive(s: _Session, page: bytes, settings, sink, ablate: Ablations, inspect, expected_version, report,
+           provenance: Provenance):
     ver = s.call("Browser.getVersion", ack=True)
     report.chrome_product = ver.get("product")
     if expected_version and _version_number(ver.get("product")) != _version_number(expected_version):
@@ -1076,7 +1197,7 @@ def _drive(s: _Session, page: bytes, settings, sink, ablate: Ablations, inspect,
             raise RenderFailure("refused", "too-wide")      # content grows with the page width
     s.call("Emulation.clearDeviceMetricsOverride", session=ps, ack=True)
     report.scale = scale
-    params = {**PRINT_PARAMS, "scale": scale}
+    params = print_params(provenance, scale, ablate)
     _drain_fail_requests(s)
 
     n = int(settings.max_pages)
@@ -1197,15 +1318,18 @@ class TempSink:
             exportfs.remove_temp(self.dir_fd, tf.name, tf.ino, tf.dev)
 
 
-def render_to_temp(dir_fd: int, page: bytes, settings, ready: Readiness):
+def render_to_temp(dir_fd: int, page: bytes, settings, ready: Readiness, *, provenance: Provenance):
     """Production: one render under the host render lock, after cleanup of proven-abandoned
-    render folders; returns the export temporary file (never published here)."""
+    render folders; returns the export temporary file (never published here). Every page
+    prints `provenance`; no Ablations are ever passed here."""
+    if not isinstance(provenance, Provenance):
+        raise TypeError("render_to_temp() needs the message's Provenance")
     if not ready.ready:
         raise RenderFailure("refused", "pdf-unavailable")
     try:
         with locks.render_lock(RENDER_LOCK_WAIT):
             cleanup_abandoned()
-            rep = render(page, settings, ready.chrome_path, TempSink(dir_fd),
+            rep = render(page, settings, ready.chrome_path, TempSink(dir_fd), provenance=provenance,
                          chrome_version_expected=ready.chrome_version)
             rep.sink_result.render_scale = rep.scale
             return rep.sink_result

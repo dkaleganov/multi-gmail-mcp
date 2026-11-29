@@ -79,9 +79,16 @@ default). A `send_email` tool exists but is **not registered** unless you arm it
   reports its own result:
   - `eml`: the exact RAW message bytes Gmail returns;
   - `html`: a sanitized, policy-wrapped view. Scripts, remote content and active markup
-    are removed, and embedded `cid:` images are inlined;
+    are removed, and embedded `cid:` images are inlined. The sender's style sheets are
+    removed, inline styles pass a property allowlist, web fonts are blocked, and header
+    values are shown without control or bidi characters. The server's header block is
+    drawn above the message body and shows the SHA-256 of the raw message;
   - `pdf`: that same view, rendered offline by headless Chrome over a private DevTools
-    pipe. Remote images are never fetched. PDF is off until you enable it (below).
+    pipe. Remote images are never fetched. Every page prints the message's From and Date at
+    the top, and the raw message's SHA-256 and the page number at the bottom, on opaque
+    bands drawn above the page, so the message can't paint over them. Only what those bands
+    visibly show is guaranteed: the PDF's text layer can still hold hidden sender text in
+    the margins. PDF is off until you enable it (below).
 - **Where files go.** `destination` names a root from `export_roots` in your config, never
   a path, and `subfolder` is an optional relative folder inside it. The layout is
   `<root>/<alias>-<12 hex of the account address's SHA-256>/<subfolder>/<message id>/`,
@@ -290,7 +297,9 @@ PDF output stays off (`pdf-unavailable`) until **both** of these are true.
    starts real Chrome with synthetic fixtures. Its only network target is a local
    listener on `127.0.0.1` / `::1`. Each protective layer is tested against a positive
    control: scripts, network, local files, page limit, wide content, supervisor, process
-   containment and resources. PDFs are checked with macOS PDFKit. It takes a few minutes:
+   containment, provenance (the header block, each page's From, Date and SHA-256 lines, and
+   the style policy) and resources. PDFs are checked with macOS PDFKit. It takes a few
+   minutes:
    ```bash
    .venv/bin/python tools/render_gates.py --out .test-tmp/gates-$(date +%Y%m%d) --write-record
    ```
@@ -350,7 +359,8 @@ Before a release, on the release commit:
    marker coverage for CPython 3.12, 3.13 and 3.14), two `pip-audit` runs (the PyPI and
    the OSV vulnerability services, with one reviewed ignore table), and a wheels-only dry
    run of the lock for CPython 3.12, 3.13 and 3.14 on Apple silicon and Intel Macs;
-3. the renderer release gates (`tools/render_gates.py`, below), every gate passing.
+3. the renderer release gates (`tools/render_gates.py`, below): 13 gates and 14 results,
+   every gate passing.
 
 ## Known limits
 
