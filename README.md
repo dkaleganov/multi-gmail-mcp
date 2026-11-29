@@ -126,8 +126,11 @@ default). A `send_email` tool exists but is **not registered** unless you arm it
   community MCP code to vet or be poisoned through. They pull in about 50 other packages,
   and `requirements.lock` pins every one of them with hashes.
 - **Per-account encrypted tokens.** Fernet (authenticated encryption), with the key in the
-  macOS Keychain and an atomic `0600` key-file fallback. Decryption tries every reachable
-  key, so a locked-Keychain session can't strand your tokens.
+  macOS Keychain and an atomic `0600` key-file fallback. A key is created only when a token is
+  written, and every write under the key file prints a warning. Reads try every key reachable
+  in the session; a token stays unreadable while the key that encrypted it is unreachable
+  (for example, a token written under the Keychain key, in a session where the Keychain is
+  locked).
 - **Strict account isolation.** Every call names an account, and the server re-verifies
   the token's real signed-in address against your config before first use. Export
   folders and journal entries bind to that verified address, never to an alias.

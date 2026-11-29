@@ -3,11 +3,13 @@
 Security properties:
 - Tokens are encrypted at rest with Fernet (authenticated AES).
 - The Fernet key lives in the macOS Keychain when available, else a key file created
-  ATOMICALLY at 0600 (and if it ever falls back to the file, a loud warning is printed).
-- Decryption tries EVERY reachable key (Keychain + key file, via MultiFernet), so a
-  session where one source is unreachable (locked Keychain over SSH, pre-login launch)
-  can never strand tokens written under the other key. Encryption always uses the
-  Keychain-first primary key, so tokens migrate back to the Keychain key over time.
+  ATOMICALLY at 0600. A key is created only when a token is written, never by a read, and
+  every write under the key file prints a warning naming the account and the file.
+- Reads try every key reachable in this session (Keychain, then key file, via MultiFernet).
+  A token stays unreadable while the key that encrypted it is unreachable: a token written
+  under the Keychain key can't be read in a session where the Keychain is locked, even when
+  a key file exists. Writes use the Keychain key when it is reachable, so tokens move back to
+  it over time.
 - The config dir is 0700; token files are 0600 and written atomically (tmp + os.replace).
 - Account aliases are strictly validated ([A-Za-z0-9_-]+); aliases and emails must be unique.
 - OAuth uses the Desktop "installed app" loopback flow.
@@ -143,45 +145,60 @@ def _keychain_key() -> tuple[bytes | None, bool]:
         return None, False
 
 
-def _create_key(keychain_usable: bool) -> bytes:
-    """Mint the very first key: Keychain preferred (key not on disk next to the
-    ciphertext), else a key file created atomically at 0600 — loudly, so a later
-    decrypt problem is diagnosable."""
+def _create_key(keychain_usable: bool) -> tuple[bytes, bool]:
+    """Mint the very first key, for a write: Keychain preferred (key not on disk next to the
+    ciphertext), else a key file created atomically at 0600. Returns (key, in_keychain)."""
     key = Fernet.generate_key()
     if keychain_usable:
         try:
             import keyring
 
             keyring.set_password(KEYRING_SERVICE, KEYRING_KEY_NAME, key.decode())
-            return key
+            return key, True
         except Exception:
             pass  # fall through to the file
     _ensure_dirs()
-    print(
-        f"[gmail-mcp-private] WARNING: storing the encryption key on disk at {KEY_FILE} "
-        f"(0600) because the macOS Keychain is unavailable. Keep FileVault on.",
-        file=sys.stderr,
-    )
     try:
         fd = os.open(str(KEY_FILE), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     except FileExistsError:  # raced another process; its key wins
-        return KEY_FILE.read_bytes()
+        return KEY_FILE.read_bytes(), False
     with os.fdopen(fd, "wb") as f:
         f.write(key)
-    return key
+    return key, False
 
 
-def _fernet() -> MultiFernet:
-    """Encrypt with the primary key; decrypt with EVERY key we can reach (Keychain first,
-    then key file). A session where one source is unreachable can then never strand tokens
-    written by another session under the other key, and once both sources are reachable
-    again, refreshed tokens re-save under the Keychain key (self-healing)."""
-    kc_key, kc_usable = _keychain_key()
+def _fernet_read() -> MultiFernet:
+    """Every key reachable in this session (Keychain first, then the key file). Never creates
+    a key: with none reachable, nothing can be decrypted."""
+    kc_key, _ = _keychain_key()
     file_key = KEY_FILE.read_bytes() if KEY_FILE.exists() else None
     keys = [k for k in (kc_key, file_key) if k]
     if not keys:
-        keys = [_create_key(kc_usable)]
+        raise TokenDecryptError("no encryption key is reachable in this session")
     return MultiFernet([Fernet(k) for k in keys])
+
+
+def _fernet_write(alias: str) -> Fernet:
+    """The key a token write uses: the Keychain key when it is reachable, else the key file,
+    and a new key only when none is reachable (Keychain first). Every write under the key
+    file prints a warning naming the account and the file."""
+    kc_key, kc_usable = _keychain_key()
+    if kc_key:
+        return Fernet(kc_key)
+    if KEY_FILE.exists():
+        key, created = KEY_FILE.read_bytes(), False
+    else:
+        key, in_keychain = _create_key(kc_usable)
+        if in_keychain:
+            return Fernet(key)
+        created = True
+    print(
+        f"[gmail-mcp-private] WARNING: the token for '{alias}' is saved under the key file {KEY_FILE} "
+        f"(0600){' (created now)' if created else ''}, because the macOS Keychain key is not reachable in "
+        f"this session. Keep FileVault on.",
+        file=sys.stderr,
+    )
+    return Fernet(key)
 
 
 def _token_path(alias: str) -> pathlib.Path:
@@ -200,7 +217,7 @@ def load_oauth_client() -> dict:
 
 def save_credentials(alias: str, creds: Credentials) -> None:
     _ensure_dirs()
-    enc = _fernet().encrypt(creds.to_json().encode())
+    enc = _fernet_write(alias).encrypt(creds.to_json().encode())
     dest = _token_path(alias)
     fd, tmp = tempfile.mkstemp(dir=str(TOKENS_DIR), prefix=".tmp-", suffix=".enc")
     try:
@@ -218,7 +235,7 @@ def _load_credentials(alias: str, scopes: list[str]) -> Credentials | None:
     if not p.exists():
         return None
     try:
-        data = _fernet().decrypt(p.read_bytes())
+        data = _fernet_read().decrypt(p.read_bytes())
     except InvalidToken:
         raise TokenDecryptError(
             f"Token for '{alias}' exists but can't be decrypted with the reachable key(s). "
