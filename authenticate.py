@@ -40,7 +40,7 @@ def main(argv: list[str]) -> int:
         return 0
     if argv[0] == "--list":
         for a in cfg.get("accounts", []):
-            print(f"{a['alias']:12} {a['email']:30} scope={a.get('scope', 'modify')}")
+            print(f"{a['alias']:12} {a['email']:30} scope={auth.effective_scope(a) or 'invalid'}")
         return 0
 
     a = by_alias.get(argv[0].lower())
@@ -49,8 +49,12 @@ def main(argv: list[str]) -> int:
         sys.exit(f"Unknown alias '{argv[0]}'. Configured: {names}")
     alias = a["alias"]  # canonical case
 
-    scopes = auth.SCOPES.get(a.get("scope", "modify"), auth.SCOPES["modify"])
-    print(f"Authorizing '{alias}' ({a['email']}) with scope '{a.get('scope', 'modify')}' ...")
+    scope = auth.effective_scope(a)
+    if scope is None:
+        sys.exit(f"Account '{alias}' has an invalid \"scope\": use \"modify\" or \"readonly\", spelled exactly. "
+                 "Nothing was signed in.")
+    scopes = auth.SCOPES[scope]
+    print(f"Authorizing '{alias}' ({a['email']}) with scope '{scope}' ...")
     print("A browser window will open — sign in to THAT account and approve.")
 
     creds = auth.authorize_interactive(alias, scopes)

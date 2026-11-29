@@ -35,7 +35,10 @@ each browser sign-in. Everything below is your playbook.
    Gmail/Workspace accounts to connect: a short alias and the exact address for each.
    Then write the file (mode 600, folder 700) based on `accounts.example.json`.
    - `modify` is the right default scope; use `readonly` for accounts the user only wants
-     to read.
+     to read. Spell it exactly: any other value disables the account. After a change,
+     re-run `authenticate.py <alias>`: editing the file doesn't revoke the grant Google
+     already issued (to revoke it, the user removes the app's access in their Google
+     Account, then signs in again).
    - Keep `enable_send: false`.
    - Ask where exports should go. The default root is `~/Downloads/gmail-exports`;
      suggest a path ending in `.noindex` if they'd rather Spotlight didn't index exported
@@ -136,6 +139,11 @@ suite. It uses a fake Gmail and a fake Chrome and a throwaway runtime folder und
 - **`stdlib-changed`.** The server's Python is not 3.14.6. Point the venv at a 3.14.6
   interpreter, or accept that `.html` and PDF exports are unavailable.
 - **`gates-not-passed` after it used to work.** Chrome updated; re-run step 9.1.
+- **`invalid-scope`.** The account's `scope` in accounts.json isn't exactly `modify` or
+  `readonly`, so that account is disabled; the others keep working. Fix the spelling, then
+  have the user start a new session.
+- **`account-readonly`.** The account is `readonly`: modify_labels, create_draft, create_label, update_label, delete_label, undo_label_change and send_email are refused before any Gmail
+  call. Reading, list_label_operations, save_attachments and export_email work.
 - **Setup stops at the dependency step.** Show the user pip's error, check the network and
   the Python version (CPython 3.12 to 3.14), and tell them the previous state was restored
   and the update is incomplete. Don't work around it: no install from `requirements.txt`, no

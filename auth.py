@@ -42,6 +42,18 @@ SCOPES = {
     "modify": ["https://www.googleapis.com/auth/gmail.modify"],
 }
 
+
+
+def effective_scope(account: dict) -> str | None:
+    """The scope an account runs with: "modify" when `scope` is missing (the documented default),
+    the value when it is exactly "modify" or "readonly", and None for anything else ("read-only",
+    "ReadOnly", "", null, a number): such an account is disabled, never widened to modify."""
+    if "scope" not in account:
+        return "modify"
+    value = account["scope"]
+    return value if isinstance(value, str) and value in SCOPES else None
+
+
 CONFIG_DIR = runtime.root()  # ~/.gmail-mcp-private unless GMAIL_MCP_RUNTIME_DIR is set (tests)
 TOKENS_DIR = CONFIG_DIR / "tokens"
 KEY_FILE = CONFIG_DIR / "fernet.key"

@@ -273,7 +273,8 @@ trade-off is that this trusts the client org-wide, so guard your `oauth_client.j
 
 | Key | Default | Meaning |
 |---|---|---|
-| `accounts` | | One entry per account: `alias` (`[A-Za-z0-9_-]+`, unique), `email` (unique), `scope` (`modify` or `readonly`) |
+| `accounts` | | One entry per account: `alias` (`[A-Za-z0-9_-]+`, unique), `email` (unique), `scope` (below) |
+| `accounts[].scope` | `modify` | `modify` or `readonly`, spelled exactly. Any other value disables that account (`invalid-scope`). A `readonly` account refuses modify_labels, create_draft, create_label, update_label, delete_label, undo_label_change and send_email before any Gmail call (`account-readonly`); reading, list_label_operations, save_attachments and export_email keep working. Re-run `authenticate.py <alias>` after a change: editing the file doesn't revoke a grant Google already issued |
 | `enable_send` | `false` | Half of the two-factor send arming; also needs `GMAIL_MCP_ALLOW_SEND=1` |
 | `export_roots` | `{"default": "~/Downloads/gmail-exports"}` | Named export folders (up to 16; names `[A-Za-z0-9_-]{1,32}`) |
 | `pdf.chrome_path` | `null` | Absolute path to Chrome; `null` uses the standard macOS location |
@@ -285,9 +286,11 @@ trade-off is that this trusts the client org-wide, so guard your `oauth_client.j
 | `label_admin` | `true` | Registers the five label-administration tools |
 | `label_delete_max_messages` | `10000` | 1 to 100000; `delete_label` refuses larger labels |
 
-An invalid value never crashes the server. It turns off only the feature it governs and
-prints a fixed warning to stderr. For example, an invalid `label_admin` registers no
-admin tools, and an invalid `label_delete_max_messages` refuses every deletion.
+An invalid account entry (an alias, a missing email, a duplicate) stops the server with an
+error. An invalid `scope` disables only that account. Any other invalid value turns off only
+the feature it governs and prints a fixed warning to stderr. For example, an invalid
+`label_admin` registers no admin tools, and an invalid `label_delete_max_messages` refuses
+every deletion.
 
 ## Enabling PDF (optional)
 
