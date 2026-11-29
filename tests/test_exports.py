@@ -75,12 +75,67 @@ class RootPinningTests(unittest.TestCase):
         d, root = make_root("pinned")
         moved = str(d) + "-moved"
         os.rename(d, moved)                 # the configured path now points nowhere
-        os.symlink("/", str(d))             # ...or somewhere hostile
-        with exports.ExportSession(target(root), {}) as s:
-            res = s.publish([req("k1", M.PDF)])
-        self.assertEqual(res[0].state, "saved")
-        self.assertTrue(os.path.exists(os.path.join(msg_dir(moved), "attachments", "file.pdf")))
+        os.symlink("/", str(d))             # ...or somewhere else
+        self.assertEqual(root.check_live(), "destination-moved")
+        with self.assertRaises(exports.ManifestError) as cm:
+            exports.ExportSession(target(root), {}).__enter__()
+        self.assertEqual(str(cm.exception), "destination-moved")
+        self.assertFalse(os.path.exists(msg_dir(moved)))
+        self.assertFalse(os.path.exists(os.path.join("/", exports.account_namespace("alpha", "alpha@example.test"))))
         os.unlink(str(d))
+
+    def test_moved_root_is_disabled_until_it_is_back(self):
+        d, root = make_root("moved")
+        moved = str(d) + "-elsewhere"
+        os.rename(d, moved)
+        self.assertEqual(root.check_live(), "destination-moved")
+        with self.assertRaises(exports.ManifestError):
+            exports.ExportSession(target(root), {}).__enter__()
+        self.assertEqual(os.listdir(moved), [])
+        os.rename(moved, d)
+        self.assertIsNone(root.check_live())
+        with exports.ExportSession(target(root), {}) as s:
+            self.assertEqual(s.publish([req("k1", M.PDF)])[0].state, "saved")
+
+    def test_replaced_root_is_removed(self):
+        d, root = make_root("replaced")
+        os.rmdir(d)
+        os.mkdir(d, 0o700)
+        self.assertEqual(root.check_live(), "destination-removed")
+
+    def test_path_lookup_failures_disable_the_root(self):
+        from unittest import mock
+        d = support.scratch("getpath")
+        os.chmod(d, 0o700)
+        real = exportfs.fcntl.fcntl
+
+        def failing(fd, op, *a):
+            if op == exportfs.fcntl.F_GETPATH:
+                raise OSError(5, "simulated F_GETPATH failure")
+            return real(fd, op, *a)
+        with mock.patch.object(exportfs.fcntl, "fcntl", failing):
+            self.assertEqual(exportfs.pin_root("x", str(d)).problem, "destination-unavailable")
+        root = exportfs.pin_root("x", str(d))
+        self.assertIsNone(root.check_live())
+        with mock.patch.object(exportfs.fcntl, "fcntl", failing):
+            self.assertEqual(root.check_live(), "destination-unavailable")
+
+    def test_claude_md_explains_a_moved_destination(self):
+        text = " ".join((support.REPO / "CLAUDE.md").read_text().split())
+        self.assertIn("`destination-moved`", text)
+        self.assertIn("Put the folder back, or update `export_roots` to the new path, then start a new session.", text)
+
+    def test_case_only_rename_and_decomposed_names(self):
+        base = support.scratch("apfs")
+        d = base / "CaseRoot"
+        d.mkdir(mode=0o700)
+        root = exportfs.pin_root("x", str(d))
+        os.rename(d, base / "caseroot")
+        self.assertEqual(root.check_live(), "destination-moved")
+        nfd = base / "cafe\u0301-root"
+        nfd.mkdir(mode=0o700)
+        root2 = exportfs.pin_root("y", str(nfd))
+        self.assertIsNone(root2.check_live())
 
     def test_deleted_root_is_unavailable_not_redirected(self):
         d, root = make_root("deleted")

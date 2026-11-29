@@ -136,6 +136,9 @@ suite. It uses a fake Gmail and a fake Chrome and a throwaway runtime folder und
 - **Exports fail with `destination-missing`, `destination-not-owned` or
   `destination-shared-writable`.** Fix the root folder as in step 5, then start a new
   session (roots are pinned at startup).
+- **Exports fail with `destination-moved`.** The export folder was moved or renamed while the
+  server ran, so that destination is disabled. Put the folder back, or update
+  `export_roots` to the new path, then start a new session.
 - **`stdlib-changed`.** The server's Python is not 3.14.6. Point the venv at a 3.14.6
   interpreter, or accept that `.html` and PDF exports are unavailable.
 - **`gates-not-passed` after it used to work.** Chrome updated; re-run step 9.1.

@@ -105,6 +105,11 @@ def has_quarantine(fd: int) -> bool:
 
 
 # --- C1: pinned roots ---------------------------------------------------------------------------
+def _getpath(fd: int) -> bytes:
+    """The kernel's current path for an open directory (F_GETPATH)."""
+    return fcntl.fcntl(fd, fcntl.F_GETPATH, b"\0" * 1024).split(b"\0", 1)[0]
+
+
 @dataclass
 class Root:
     name: str
@@ -113,6 +118,7 @@ class Root:
     dev: int = 0
     ino: int = 0
     problem: str | None = None  # fixed code when unavailable
+    pinned_path: bytes = b""   # the F_GETPATH value read once at startup (GML-07)
 
     @property
     def available(self) -> bool:
@@ -129,7 +135,10 @@ class Root:
         return self.display_path
 
     def check_live(self) -> str | None:
-        """A pinned root whose directory was deleted is unavailable (no redirect)."""
+        """A pinned root whose directory was deleted or replaced is unavailable (no redirect),
+        and one that was moved or renamed after startup is disabled (destination-moved): its
+        kernel path must still equal the one read at startup. A failed path read disables it
+        too (fail closed)."""
         if self.fd is None:
             return self.problem or "destination-unavailable"
         try:
@@ -143,14 +152,21 @@ class Root:
         # names the pinned inode means it was removed. (Read-only check; exports still go
         # through the descriptor, never through this path.)
         try:
-            cur = fcntl.fcntl(self.fd, fcntl.F_GETPATH, b"\0" * 1024).split(b"\0", 1)[0]
+            cur = _getpath(self.fd)
+        except (OSError, AttributeError, ValueError):
+            return "destination-unavailable"
+        try:
             pst = os.stat(cur, follow_symlinks=False)
             if (pst.st_dev, pst.st_ino) != (st.st_dev, st.st_ino):
                 return "destination-removed"
         except FileNotFoundError:
             return "destination-removed"
-        except (OSError, AttributeError, ValueError):
-            pass
+        except (OSError, ValueError):
+            return "destination-unavailable"
+        # comparing two F_GETPATH values avoids false differences between the configured string
+        # and the kernel's path (case, /tmp and /private/tmp)
+        if cur != self.pinned_path:
+            return "destination-moved"
         return None
 
 
@@ -177,7 +193,12 @@ def pin_root(name: str, configured: str) -> Root:
     if problem:
         os.close(fd)
         return Root(name, resolved, None, problem=problem)
-    return Root(name, resolved, fd, dev=st.st_dev, ino=st.st_ino)
+    try:
+        pinned = _getpath(fd)
+    except (OSError, AttributeError, ValueError):
+        os.close(fd)        # the moved-root check couldn't run: disabled
+        return Root(name, resolved, None, problem="destination-unavailable")
+    return Root(name, resolved, fd, dev=st.st_dev, ino=st.st_ino, pinned_path=pinned)
 
 
 # --- C3: directories ------------------------------------------------------------------------------
