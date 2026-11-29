@@ -1,4 +1,4 @@
-"""Append-only audit log for the Gmail MCP server.
+"""Rotating, metadata-only audit log for the Gmail MCP server.
 
 Writes one JSON line per tool invocation to <runtime root>/audit.log (0600, rotating); the
 runtime root is ~/.gmail-mcp-private unless GMAIL_MCP_RUNTIME_DIR is set (tests).
@@ -7,7 +7,8 @@ fixed flags — never email bodies, subjects, recipients, label names, filter cr
 query text. Logging must never break a tool, so errors are caught; but since v5 a failed
 write is REPORTED (log() returns False) so the caller can surface a fixed "audit degraded"
 diagnostic instead of hiding it. The handler forces 0600 on the base file AND every
-rotated file.
+rotated file. The log rotates at about 1 MB and keeps three older files, so old records age
+out; it is a usage record, not tamper evidence: code running as the user can edit it.
 """
 from __future__ import annotations
 
